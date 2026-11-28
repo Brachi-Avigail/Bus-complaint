@@ -38,6 +38,8 @@ const envSchema = z.object({
   LOG_FULL_ID: z.preprocess(emptyToUndefined, booleanString),
   // Wrong ID attempts per call before hanging up. 0 = no limit (default)
   IVR_MAX_ATTEMPTS: z.preprocess(emptyToUndefined, z.coerce.number().int().min(0).max(10).default(0)),
+  // Requests per minute per IP on /api/ivr
+  IVR_RATE_LIMIT: z.preprocess(emptyToUndefined, z.coerce.number().int().positive().default(300)),
   // Express "trust proxy" (needed behind ngrok / a load balancer for correct req.ip). e.g. 1, true
   TRUST_PROXY: z.preprocess(emptyToUndefined, z.string().optional()),
 });

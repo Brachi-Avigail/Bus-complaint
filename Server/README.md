@@ -145,7 +145,54 @@ Yemot (type=api) -> /api/ivr -> rate limit -> ivrAuth -> ivr.controller -> ivr.s
 
 1. New call -> `read` with the welcome prompt ("... and press # to finish"), variable `ID`, at least 5 digits, no max (input ends with `#`), `*` blocked.
 2. Valid `ID` -> play the keyed ID back digit by digit, `read` variable `CONFIRM` (1 digit, only `1` or `2`).
-   - `CONFIRM=1` -> log the ID, play a thank-you message, hang up.
+   - `CONFIRM=1` -> log the ID, then `read` variable `DATE`: the incident date as day + month (DDMM, 4 digits) and `#`.
+     The year is inferred (`services/dateValidator.js`): the date must be within the last 30 days, Israel time,
+     today included. Invalid date or format -> "invalid, try again"; older than 30 days (or a future DDMM,
+     which means last year) -> "up to 30 days back, try again".
+     A valid date is played back ("15 בנובמבר 2026"), `read` variable `DATE_CONFIRM` (only `1` or `2`).
+     `DATE_CONFIRM=2` -> key the date again. `DATE_CONFIRM=1` -> `read` variable `STATION`
+     ("key the station number and press #").
+     When `STATION` arrives: validate it (1-5 digits, not 0, same rules as `GET /api/stops/:code`),
+     look up the stop name with `getStopNameByCode` (`services/stops.service.js`), play
+     "the station you keyed is <name>", `read` variable `STATION_CONFIRM` (only `1` or `2`).
+     - Invalid number or unknown stop -> say so and `read` `STATION` again. DB error -> error message, hang up.
+     - `STATION_CONFIRM=1` -> `read` variable `LINE` ("key the line number and press #").
+       The line must be 1-3 digits, not 0 (leading zeros are dropped: `048` -> `48`), and must stop at the
+       confirmed station: `lineServesStop` (`services/lines.service.js`) checks
+       `gtfs_routes.route_short_name` -> `gtfs_patterns` -> `gtfs_pattern_stops` -> `gtfs_stops.stop_code`
+       (any operator, direction or alternative of the line counts).
+       Invalid number -> "invalid, try again"; line not at the station ->
+       "line <number> does not stop at <stop name>, try again". DB error -> error message, hang up.
+       A valid line is played back, `read` variable `LINE_CONFIRM` (only `1` or `2`).
+       - `LINE_CONFIRM=1` -> `read` variable `TIME`: the planned departure time of the bus from its
+         **origin** (first) stop, then `#`. `*` is allowed as a separator.
+         `services/departureTime.js` normalizes `1405`, `945`, `14*05` (also `14:05`, `14.05`) to `HH:MM`;
+         anything else, or hour > 23 / minute > 59 -> "invalid, try again".
+         Date + time are combined in Asia/Jerusalem; later than now -> "not yet, try again".
+         Then `findTripsByOriginDeparture` (`services/lines.service.js`, SQL `gtfs_trips_by_origin_departure`)
+         looks for a planned trip of the confirmed line that stops at the confirmed station and left its
+         origin within +/- 2 minutes (`TIME_TOLERANCE_MIN`) on the incident date, from the `hist_*` history
+         (service days already resolved per date; trips after midnight, GTFS >= 24:00, count under the
+         calendar date they actually ran).
+         - No trip -> "no trip for line X from <origin> towards <destination> at K, try again"
+           (origin / destination from `route_long_name`, left out when the line has several directions at the station).
+         - Date not in `hist_days` -> "cannot check the schedule for this date, try again" (the time is rejected).
+         - Trips of several directions match -> `read` variable `DIRECTION` ("towards <destination> press 1, ...").
+         - Otherwise play "the departure time you keyed is 14:05 towards <destination>", `read` `TIME_CONFIRM`.
+           `TIME_CONFIRM=1` -> keep `confirmedTime` + `confirmedTripKey` (hist `trip_key`; GTFS `trip_id`
+           changes daily) in the call state, then `read` variable `REASON`: "key the complaint reason
+           number and press #", followed by every active reason as "<description> press <code>"
+           (`getActiveReasons`, `services/reasons.service.js`: `complaint_reasons` where `is_active = true`,
+           ordered by `reason_id`, read again on every prompt; the code is read digit by digit).
+           No active reason -> error message, hang up.
+           - Code not in that list (unknown or inactive) or not 1-4 digits -> "invalid, try again" + the list again.
+           - Valid code -> "the complaint reason you keyed is <description>", `read` `REASON_CONFIRM`.
+             `REASON_CONFIRM=1` -> keep `confirmedReason` in the call state, log all details (incl. the reason),
+             "thank you, details received", hang up. `REASON_CONFIRM=2` -> the reason prompt + list again.
+           `TIME_CONFIRM=2` -> key the time again.
+       - `LINE_CONFIRM=2` -> key the line again.
+     - `STATION_CONFIRM=2` -> "key the station number again and press #", back to `STATION`.
+     Stop names are read with TTS: `.`, `-`, `"` and `'` are replaced by spaces (e.g. "ת. מרכזית" -> "ת מרכזית").
    - `CONFIRM=2` -> "key the ID again and press #", back to the `ID` step.
    The current stage is kept per call on the server, because Yemot resends every value collected
    so far (an old `CONFIRM=2` arrives together with the newly keyed `ID`).
@@ -178,6 +225,7 @@ storage (Redis or a Supabase table). See `services/callStateStore.js`.
 | `IVR_ALLOWED_IPS` | - | Optional comma-separated IP allow list (exact match) |
 | `LOG_FULL_ID` | `false` | `true` logs the full ID (development only). `false` logs `******782` |
 | `IVR_MAX_ATTEMPTS` | `0` | Wrong attempts per call before hanging up. `0` = no limit |
+| `IVR_RATE_LIMIT` | `300` | Requests per minute per IP on `/api/ivr` |
 | `TRUST_PROXY` | - | Express `trust proxy` value behind ngrok / a load balancer (for example `1`). Needed for `IVR_ALLOWED_IPS` |
 
 Auth rules: if both `IVR_SECRET` and `IVR_ALLOWED_IPS` are set, both must pass.
@@ -340,6 +388,18 @@ select * from hist_days where service_date = '2026-11-10';
 From Node: `supabase.rpc('gtfs_planned_departures', { p_date, p_stop_code, p_line })`.
 `p_line` = `null` returns all lines at the stop. Trips after midnight that belong to the previous
 service day (GTFS times >= 24:00) are included under the calendar date they actually run.
+
+Both functions read the view `hist_stop_trips` (every trip x service date x stop; filter it, never
+select it whole). To check a departure time from the origin stop:
+
+```sql
+-- Trips of line 480 via stop sign 4170 that left their first stop between 14:03 and 14:07
+select trip_key, origin_departure_at, direction_id, route_long_name
+from gtfs_trips_by_origin_departure(4170, '480', '2026-11-10 14:03', '2026-11-10 14:07');
+```
+
+After changing `db/gtfs_history.sql`, apply it to the database: it runs on every `npm run gtfs:import`
+/ `gtfs:backfill`, or run the file once in the Supabase SQL editor.
 
 Past days come from the daily GTFS archive of the Public Knowledge Workshop (Open Bus Stride):
 `https://openbus-stride-public.s3.eu-west-1.amazonaws.com/gtfs_archive/YYYY/MM/DD/israel-public-transportation.zip`.

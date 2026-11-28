@@ -26,6 +26,17 @@ const extractIvrParams = (req) => {
     id: asString(raw),
     idValuesReceived: valueCount(raw), // diagnostics only, never the value itself
     confirm: asString(params[ivrService.CONFIRM_VAR]),
+    date: asString(params[ivrService.DATE_VAR]),
+    dateConfirm: asString(params[ivrService.DATE_CONFIRM_VAR]),
+    station: asString(params[ivrService.STATION_VAR]),
+    stationConfirm: asString(params[ivrService.STATION_CONFIRM_VAR]),
+    line: asString(params[ivrService.LINE_VAR]),
+    lineConfirm: asString(params[ivrService.LINE_CONFIRM_VAR]),
+    time: asString(params[ivrService.TIME_VAR]),
+    direction: asString(params[ivrService.DIRECTION_VAR]),
+    timeConfirm: asString(params[ivrService.TIME_CONFIRM_VAR]),
+    reason: asString(params[ivrService.REASON_VAR]),
+    reasonConfirm: asString(params[ivrService.REASON_CONFIRM_VAR]),
   };
 };
 

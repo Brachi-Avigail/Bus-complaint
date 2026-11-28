@@ -12,7 +12,9 @@
     "dev": "nodemon src/server.js",
     "test": "node --test",
     "gtfs:import": "node scripts/gtfs-import.js",
-    "gtfs:backfill": "node scripts/gtfs-backfill.js"
+    "gtfs:backfill": "node scripts/gtfs-backfill.js",
+    "db:complaints": "node scripts/db-complaints.js",
+    "db:complaints:rollback": "node scripts/db-complaints.js --rollback"
   },
   "dependencies": {
     "@supabase/supabase-js": "^2.45.0",

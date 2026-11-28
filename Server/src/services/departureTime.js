@@ -63,6 +63,25 @@ export const departureWindow = (date, time, now = new Date()) => {
   };
 };
 
+// An arrival keyed more than this before the departure means the next day
+const NEXT_DAY_THRESHOLD_MS = 12 * 60 * MINUTE_MS;
+const DAY_MS = 24 * 60 * MINUTE_MS;
+
+/**
+ * Puts a keyed arrival time (HH:MM) on a date, relative to the trip's planned departure
+ * from its origin ('YYYY-MM-DDTHH:MM:SS', local Israel time). No schedule lookup.
+ * Same date as the departure, unless the time is more than 12 hours earlier than the
+ * departure: then it is after midnight, the next day (departure 23:50, arrival 00:20).
+ * A slightly earlier time (14:03 for a 14:05 departure) stays on the same date.
+ * Returns { at: 'YYYY-MM-DDTHH:MM:00', inFuture }.
+ */
+export const arrivalDateTime = (departureAt, arrivalTime, now = new Date()) => {
+  const departureMs = localToMs(departureAt);
+  let atMs = localToMs(`${String(departureAt).slice(0, 10)}T${arrivalTime}:00`);
+  if (atMs < departureMs - NEXT_DAY_THRESHOLD_MS) atMs += DAY_MS;
+  return { at: msToLocal(atMs), inFuture: atMs > localToMs(israelLocalNow(now)) };
+};
+
 /**
  * From the trips found in the window, keeps the closest one per direction
  * (closest first). One result = unambiguous; several = ask for the direction.

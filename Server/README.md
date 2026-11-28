@@ -187,8 +187,19 @@ Yemot (type=api) -> /api/ivr -> rate limit -> ivrAuth -> ivr.controller -> ivr.s
            No active reason -> error message, hang up.
            - Code not in that list (unknown or inactive) or not 1-4 digits -> "invalid, try again" + the list again.
            - Valid code -> "the complaint reason you keyed is <description>", `read` `REASON_CONFIRM`.
-             `REASON_CONFIRM=1` -> keep `confirmedReason` in the call state, log all details (incl. the reason),
-             "thank you, details received", hang up. `REASON_CONFIRM=2` -> the reason prompt + list again.
+             `REASON_CONFIRM=1` -> keep `confirmedReason` in the call state. Reason 2 ("late departure",
+             `LATE_DEPARTURE_REASON_ID`) -> `read` variable `ARRIVAL` (below). Any other reason -> log all
+             details (incl. the reason), "thank you, details received", hang up.
+             `REASON_CONFIRM=2` -> the reason prompt + list again.
+           - `ARRIVAL` (late departure only): when the bus actually reached the caller's station. Same formats
+             as the departure time. No schedule lookup during the call: only the format and "not in the future"
+             are checked; an arrival earlier than planned is accepted. The time is put on the date of the trip's
+             planned origin departure, or the next day when it is more than 12 hours earlier than that departure
+             (departure 23:50, arrival 00:20) (`arrivalDateTime`, `services/departureTime.js`).
+             Played back, `read` `ARRIVAL_CONFIRM`. `ARRIVAL_CONFIRM=1` -> keep `confirmedArrival` in the call
+             state, log all details + `actualArrival`, thank you, hang up. `ARRIVAL_CONFIRM=2` -> key the arrival
+             time again. The planned arrival at the station (`complaints.planned_arrival_at`, required for
+             reason 2) is not computed in the call.
            `TIME_CONFIRM=2` -> key the time again.
        - `LINE_CONFIRM=2` -> key the line again.
      - `STATION_CONFIRM=2` -> "key the station number again and press #", back to `STATION`.

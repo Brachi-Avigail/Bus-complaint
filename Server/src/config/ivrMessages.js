@@ -61,6 +61,16 @@ export const ivrMessages = Object.freeze({
   reasonOption: (description) => `${description} הקש`,
   // Played before the description: "<reasonConfirmPrefix> <description> <confirmOptions>"
   reasonConfirmPrefix: ['סיבת התלונה שהוקשה היא'],
+  // Late departure only: when the bus actually reached the caller's station
+  enterArrival: [
+    'נא הקש את שעת הגעת האוטובוס לתחנה',
+    'שעות ודקות בארבע ספרות ולאחריו הקש סולמית',
+  ],
+  reenterArrival: ['הקש שוב את שעת ההגעה', 'שעות ודקות בארבע ספרות ולאחריו הקש סולמית'],
+  invalidArrival: ['השעה שהוקשה אינה תקינה', 'נא נסה שוב'],
+  arrivalInFuture: ['השעה שהוקשה עדיין לא הגיעה', 'נא נסה שוב'],
+  // Played before the time: "<arrivalConfirmPrefix> 14:20 <confirmOptions>"
+  arrivalConfirmPrefix: ['שעת ההגעה שהוקשה היא'],
   detailsReceived: ['תודה', 'הפרטים התקבלו'],
   tooManyAttempts: ['מספר הניסיונות הסתיים', 'תודה שפנית אלינו ולהתראות'],
   error: ['אירעה שגיאה במערכת', 'נא נסה שוב מאוחר יותר'],

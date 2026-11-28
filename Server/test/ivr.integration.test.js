@@ -209,9 +209,17 @@ const YESTERDAY_DDMM = pad2(YESTERDAY.day) + pad2(YESTERDAY.month);
 const YESTERDAY_ISO = yesterdayUtc.toISOString().slice(0, 10);
 const isoDaysBefore = (days) =>
   new Date(yesterdayUtc.getTime() - days * 24 * 60 * 60 * 1000).toISOString().slice(0, 10);
+const twoDaysAgoUtc = new Date(yesterdayUtc.getTime() - 24 * 60 * 60 * 1000);
+const TWO_DAYS_AGO = {
+  year: twoDaysAgoUtc.getUTCFullYear(),
+  month: twoDaysAgoUtc.getUTCMonth() + 1,
+  day: twoDaysAgoUtc.getUTCDate(),
+};
+const TWO_DAYS_AGO_DDMM = pad2(TWO_DAYS_AGO.day) + pad2(TWO_DAYS_AGO.month);
 const DATES = {
   [TODAY_DDMM]: TODAY_SPOKEN,
   [YESTERDAY_DDMM]: formatHebrewDate(YESTERDAY),
+  [TWO_DAYS_AGO_DDMM]: formatHebrewDate(TWO_DAYS_AGO),
 };
 
 // Runs a call up to the station prompt (ID and the date confirmed; today by default)
@@ -565,9 +573,13 @@ test('time confirm: unexpected key asks to confirm again', async () => {
 });
 
 // Runs a call up to the reason prompt (time 14:05 of line 960 confirmed)
-const reachReasonStep = async (callId) => {
-  mockSchedule([trip({ trip_key: 7, origin_sec: 14 * H + 5 * 60 })], [YESTERDAY_ISO]);
-  const params = { ...(await reachTimeStep(callId)), TIME: '1405' };
+// Defaults: yesterday, a trip leaving its origin at 14:05. Options pick another date / trip.
+const reachReasonStep = async (
+  callId,
+  { ddmm = YESTERDAY_DDMM, trips = [trip({ trip_key: 7, origin_sec: 14 * H + 5 * 60 })], covered = [YESTERDAY_ISO], time = '1405' } = {}
+) => {
+  mockSchedule(trips, covered);
+  const params = { ...(await reachTimeStep(callId, ddmm)), TIME: time };
   await call(params);
   assert.equal((await call({ ...params, TIME_CONFIRM: '1' })).text, REASON_READ);
   return { ...params, TIME_CONFIRM: '1' };
@@ -580,8 +592,8 @@ test('reason: reads every active reason by code, only is_active = true, ordered 
 });
 
 test('reason: valid code -> description played back, 1 logs all details + reason, hangup', async () => {
-  const params = { ...(await reachReasonStep('r2')), REASON: '2' };
-  assert.equal((await call(params)).text, reasonConfirmRead('יציאה מאוחרת'));
+  const params = { ...(await reachReasonStep('r2')), REASON: '3' };
+  assert.equal((await call(params)).text, reasonConfirmRead('הנהג לא עצר בתחנה'));
   assert.equal((await call({ ...params, REASON_CONFIRM: '1' })).text, DETAILS_RECEIVED);
 
   const entry = eventLog('details_received');
@@ -589,8 +601,9 @@ test('reason: valid code -> description played back, 1 logs all details + reason
   assert.equal(entry.line, '960');
   assert.equal(entry.time, '14:05');
   assert.equal(entry.tripKey, 7);
-  assert.equal(entry.reason, 2);
-  assert.equal(entry.reasonDescription, 'יציאה מאוחרת');
+  assert.equal(entry.reason, 3);
+  assert.equal(entry.reasonDescription, 'הנהג לא עצר בתחנה');
+  assert.equal(entry.actualArrival, undefined);
 });
 
 test('reason: code not in the table or inactive -> "invalid", list read again', async () => {
@@ -846,4 +859,119 @@ test('existing users routes are untouched (404 JSON for unknown route)', async (
   const res = await request(app).get('/api/nope');
   assert.equal(res.status, 404);
   assert.equal(res.body.success, false);
+});
+
+const ARRIVAL_OPTIONS = '=ARRIVAL,no,,1,10,No,no,no';
+const ARRIVAL_READ =
+  'read=t-נא הקש את שעת הגעת האוטובוס לתחנה.t-שעות ודקות בארבע ספרות ולאחריו הקש סולמית' +
+  ARRIVAL_OPTIONS;
+const ARRIVAL_REENTER =
+  't-הקש שוב את שעת ההגעה.t-שעות ודקות בארבע ספרות ולאחריו הקש סולמית' + ARRIVAL_OPTIONS;
+const arrivalConfirmRead = (time) =>
+  `read=t-שעת ההגעה שהוקשה היא.t-${time}.t-לאישור הקש אחת.t-לשינוי הקש שתיים=ARRIVAL_CONFIRM,no,1,1,7,No,yes,yes,,1.2`;
+
+// Runs a call up to the arrival prompt (reason 2, late departure, confirmed)
+const reachArrivalStep = async (callId, options) => {
+  const params = { ...(await reachReasonStep(callId, options)), REASON: '2' };
+  assert.equal((await call(params)).text, reasonConfirmRead('יציאה מאוחרת'));
+  assert.equal((await call({ ...params, REASON_CONFIRM: '1' })).text, ARRIVAL_READ);
+  return { ...params, REASON_CONFIRM: '1' };
+};
+
+// From here on any database access fails the call (error message + hang up)
+const forbidDatabase = () => {
+  mock.method(supabase, 'from', () => {
+    throw new Error('no database access expected');
+  });
+  mock.method(supabase, 'rpc', async () => {
+    throw new Error('no database access expected');
+  });
+};
+
+test('arrival: only reason 2 asks for it; valid time played back, 1 logs it, hangup', async () => {
+  const params = await reachArrivalStep('a1');
+  forbidDatabase();
+
+  const withArrival = { ...params, ARRIVAL: '1420' };
+  assert.equal((await call(withArrival)).text, arrivalConfirmRead('14:20'));
+  assert.equal((await call({ ...withArrival, ARRIVAL_CONFIRM: '1' })).text, DETAILS_RECEIVED);
+
+  const entry = eventLog('details_received');
+  assert.equal(entry.callId, 'a1');
+  assert.equal(entry.reason, 2);
+  assert.equal(entry.tripKey, 7);
+  assert.equal(entry.plannedDeparture, `${YESTERDAY_ISO}T14:05:00`);
+  assert.equal(entry.actualArrival, `${YESTERDAY_ISO}T14:20:00`);
+});
+
+test('arrival: other formats are normalized (14*20, 945 -> 09:45)', async () => {
+  const params = await reachArrivalStep('a2');
+  assert.equal((await call({ ...params, ARRIVAL: '14*20' })).text, arrivalConfirmRead('14:20'));
+  assert.equal((await call({ ...params, ARRIVAL_CONFIRM: '2' })).text, 'read=' + ARRIVAL_REENTER);
+  assert.equal(
+    (await call({ ...params, ARRIVAL: ['14*20', '945'], ARRIVAL_CONFIRM: '2' })).text,
+    arrivalConfirmRead('09:45')
+  );
+});
+
+test('arrival: earlier than the planned departure is accepted (no schedule check)', async () => {
+  const params = { ...(await reachArrivalStep('a3')), ARRIVAL: '1400' };
+  assert.equal((await call(params)).text, arrivalConfirmRead('14:00'));
+  await call({ ...params, ARRIVAL_CONFIRM: '1' });
+  assert.equal(eventLog('details_received').actualArrival, `${YESTERDAY_ISO}T14:00:00`);
+});
+
+test('arrival: after midnight (departure 23:50, arrival 00:20) is the next day', async () => {
+  const twoDaysAgoIso = isoDaysBefore(1);
+  const params = {
+    ...(await reachArrivalStep('a4', {
+      ddmm: TWO_DAYS_AGO_DDMM,
+      trips: [trip({ trip_key: 8, origin_sec: 23 * H + 50 * 60, service_date: twoDaysAgoIso })],
+      covered: [twoDaysAgoIso],
+      time: '2350',
+    })),
+    ARRIVAL: '0020',
+  };
+  assert.equal((await call(params)).text, arrivalConfirmRead('00:20'));
+  await call({ ...params, ARRIVAL_CONFIRM: '1' });
+  assert.equal(eventLog('details_received').actualArrival, `${YESTERDAY_ISO}T00:20:00`);
+});
+
+test('arrival: future time is rejected', async () => {
+  // Trip today at 00:01; assumes the test does not run between 00:00 and 00:01 or at 23:59
+  const params = await reachArrivalStep('a5', {
+    ddmm: TODAY_DDMM,
+    trips: [trip({ trip_key: 1, origin_sec: 60, service_date: TODAY_ISO })],
+    covered: [TODAY_ISO],
+    time: '0001',
+  });
+  assert.equal(
+    (await call({ ...params, ARRIVAL: '2359' })).text,
+    'read=t-השעה שהוקשה עדיין לא הגיעה.t-נא נסה שוב.' + ARRIVAL_REENTER
+  );
+});
+
+test('arrival: invalid format -> "invalid", asks again', async () => {
+  const params = await reachArrivalStep('a6');
+  const invalid = 'read=t-השעה שהוקשה אינה תקינה.t-נא נסה שוב.' + ARRIVAL_REENTER;
+  for (const arrival of ['12', '2460', '2400', '14050', '*1420']) {
+    assert.equal((await call({ ...params, ARRIVAL: arrival })).text, invalid, arrival);
+  }
+});
+
+test('arrival change with 2: new time confirmed despite the resent ARRIVAL_CONFIRM=2', async () => {
+  const params = { ...(await reachArrivalStep('a7')), ARRIVAL: '1420' };
+  await call(params);
+  assert.equal((await call({ ...params, ARRIVAL_CONFIRM: '2' })).text, 'read=' + ARRIVAL_REENTER);
+
+  const next = { ...params, ARRIVAL: ['1420', '1430'], ARRIVAL_CONFIRM: '2' };
+  assert.equal((await call(next)).text, arrivalConfirmRead('14:30'));
+  assert.equal((await call({ ...next, ARRIVAL_CONFIRM: '1' })).text, DETAILS_RECEIVED);
+  assert.equal(eventLog('details_received').actualArrival, `${YESTERDAY_ISO}T14:30:00`);
+});
+
+test('arrival confirm: unexpected key asks to confirm again', async () => {
+  const params = { ...(await reachArrivalStep('a8')), ARRIVAL: '1420' };
+  await call(params);
+  assert.equal((await call({ ...params, ARRIVAL_CONFIRM: '5' })).text, arrivalConfirmRead('14:20'));
 });

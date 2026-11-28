@@ -6,6 +6,7 @@ import {
   closestTripPerDirection,
   israelLocalNow,
   TIME_TOLERANCE_MIN,
+  arrivalDateTime,
 } from '../src/services/departureTime.js';
 
 // 23 Nov 2026, 12:00 Israel time (UTC+2)
@@ -72,4 +73,28 @@ test('closest trip per direction, closest direction first', () => {
   const result = closestTripPerDirection(trips, '2026-11-22T14:05:00');
   assert.deepEqual(result.map((t) => t.trip_key), [2, 3]);
   assert.deepEqual(closestTripPerDirection(trips.slice(0, 2), '2026-11-22T14:04:00').length, 1);
+});
+
+test('arrival: same date as the departure; slightly earlier stays on that date', async () => {
+  assert.deepEqual(arrivalDateTime('2026-11-22T14:05:00', '14:20', NOW), {
+    at: '2026-11-22T14:20:00',
+    inFuture: false,
+  });
+  assert.equal(arrivalDateTime('2026-11-22T14:05:00', '14:00', NOW).at, '2026-11-22T14:00:00');
+  // Up to 12 hours earlier: same date
+  assert.equal(arrivalDateTime('2026-11-22T14:05:00', '02:05', NOW).at, '2026-11-22T02:05:00');
+});
+
+test('arrival: more than 12 hours before the departure is after midnight, next day', async () => {
+  assert.equal(arrivalDateTime('2026-11-21T23:50:00', '00:20', NOW).at, '2026-11-22T00:20:00');
+  assert.equal(arrivalDateTime('2026-11-21T14:05:00', '02:04', NOW).at, '2026-11-22T02:04:00');
+});
+
+test('arrival: later than now (Israel time) is in the future', async () => {
+  assert.equal(arrivalDateTime('2026-11-23T11:00:00', '12:01', NOW).inFuture, true);
+  assert.equal(arrivalDateTime('2026-11-23T11:00:00', '12:00', NOW).inFuture, false);
+  // Later today -> future
+  assert.equal(arrivalDateTime('2026-11-23T11:50:00', '23:00', NOW).inFuture, true);
+  // After midnight of a departure today is tomorrow -> future
+  assert.equal(arrivalDateTime('2026-11-23T23:50:00', '00:20', NOW).inFuture, true);
 });

@@ -11,7 +11,12 @@ import {
   isScheduleDateCovered,
 } from './lines.service.js';
 import { validateIncidentDate, formatHebrewDate } from './dateValidator.js';
-import { parseDepartureTime, departureWindow, closestTripPerDirection } from './departureTime.js';
+import {
+  parseDepartureTime,
+  departureWindow,
+  closestTripPerDirection,
+  arrivalDateTime,
+} from './departureTime.js';
 import { getActiveReasons } from './reasons.service.js';
 import { stopCodeParamsSchema } from '../schemas/stop.schema.js';
 
@@ -30,6 +35,12 @@ export const DIRECTION_VAR = 'DIRECTION';
 export const TIME_CONFIRM_VAR = 'TIME_CONFIRM';
 export const REASON_VAR = 'REASON';
 export const REASON_CONFIRM_VAR = 'REASON_CONFIRM';
+export const ARRIVAL_VAR = 'ARRIVAL';
+export const ARRIVAL_CONFIRM_VAR = 'ARRIVAL_CONFIRM';
+
+// complaint_reasons.reason_id of "late departure" ('יציאה מאוחרת'). Same code as the
+// complaints_arrival_times_by_reason constraint in db/complaints.sql.
+export const LATE_DEPARTURE_REASON_ID = 2;
 
 // Reason code keyed on the phone (complaint_reasons.reason_id is a smallint)
 const REASON_PATTERN = /^\d{1,4}$/;
@@ -55,6 +66,8 @@ const STAGE_DIRECTION = 'direction';
 const STAGE_TIME_CONFIRM = 'time_confirm';
 const STAGE_REASON = 'reason';
 const STAGE_REASON_CONFIRM = 'reason_confirm';
+const STAGE_ARRIVAL = 'arrival';
+const STAGE_ARRIVAL_CONFIRM = 'arrival_confirm';
 
 const log = (event, data) => {
   console.log(JSON.stringify({ ts: new Date().toISOString(), source: 'ivr', event, ...data }));
@@ -197,6 +210,46 @@ const promptForReason = async (callId, prompt) => {
     return messageAndHangup(ivrMessages.error);
   }
   return askForReason(reasons, prompt);
+};
+
+// Actual arrival time at the caller's station (late departure only), input ends with "#".
+// Same formats as the departure time.
+const askForArrival = (prompt = ivrMessages.enterArrival) =>
+  readDigits({
+    prompt,
+    varName: ARRIVAL_VAR,
+    maxDigits: undefined,
+    minDigits: 1,
+    timeoutSec: 10,
+    blockAsterisk: false,
+    blockZero: false,
+  });
+
+// "The arrival time you keyed is 14:20. To confirm press 1, to change press 2"
+const askToConfirmArrival = (arrival) =>
+  askConfirmOrChange([...ivrMessages.arrivalConfirmPrefix, arrival.time], ARRIVAL_CONFIRM_VAR);
+
+// Last step: log everything collected in the call, thank the caller, hang up
+const finishCall = (call, state, extra = {}) => {
+  const trip = state.confirmedTrip;
+  log('details_received', {
+    callId: call.callId,
+    phone: call.phone,
+    id: env.LOG_FULL_ID ? state.confirmedId : maskId(state.confirmedId),
+    date: state.confirmedDate,
+    station: state.confirmedStation.code,
+    stopName: state.confirmedStation.name,
+    line: state.confirmedLine,
+    time: state.confirmedTime,
+    tripKey: state.confirmedTripKey,
+    directionId: trip.direction_id,
+    plannedDeparture: trip.origin_departure_at,
+    reason: state.confirmedReason.code,
+    reasonDescription: state.confirmedReason.description,
+    ...extra,
+  });
+  callState.clearCall(call.callId);
+  return messageAndHangup(ivrMessages.detailsReceived);
 };
 
 // Station number: input ends with "#"
@@ -551,30 +604,20 @@ const handleReason = async (call) => {
   return askToConfirmReason(reason);
 };
 
-// Stage "reason_confirm": 1 = done (for now: log, thank, hang up), 2 = key the reason again
+// Stage "reason_confirm": 1 = late departure -> ask for the arrival time, other reasons -> done
+// (for now: log, thank, hang up); 2 = key the reason again
 const handleReasonConfirmation = async (call, state) => {
   if (call.reasonConfirm === CONFIRM_YES) {
     const reason = state.pendingReason;
     // Kept in the state for the next steps (complaint record)
     callState.updateCall(call.callId, { confirmedReason: reason, pendingReason: undefined });
-    const trip = state.confirmedTrip;
-    log('details_received', {
-      callId: call.callId,
-      phone: call.phone,
-      id: env.LOG_FULL_ID ? state.confirmedId : maskId(state.confirmedId),
-      date: state.confirmedDate,
-      station: state.confirmedStation.code,
-      stopName: state.confirmedStation.name,
-      line: state.confirmedLine,
-      time: state.confirmedTime,
-      tripKey: state.confirmedTripKey,
-      directionId: trip.direction_id,
-      plannedDeparture: trip.origin_departure_at,
-      reason: reason.code,
-      reasonDescription: reason.description,
-    });
-    callState.clearCall(call.callId);
-    return messageAndHangup(ivrMessages.detailsReceived);
+
+    if (reason.code === LATE_DEPARTURE_REASON_ID) {
+      callState.updateCall(call.callId, { stage: STAGE_ARRIVAL });
+      log('reason_confirmed', { callId: call.callId, reason: reason.code });
+      return askForArrival();
+    }
+    return finishCall(call, state);
   }
 
   if (call.reasonConfirm === CONFIRM_CHANGE) {
@@ -585,6 +628,48 @@ const handleReasonConfirmation = async (call, state) => {
 
   // Missing or unexpected key: ask again
   return askToConfirmReason(state.pendingReason);
+};
+
+// Stage "arrival": format and "not in the future" only. No schedule lookup during the call
+// (the planned arrival at the station is not computed here).
+const handleArrival = (call, state) => {
+  if (!call.arrival) return askForArrival();
+
+  const parsed = parseDepartureTime(call.arrival);
+  if (!parsed.valid) {
+    log('invalid_arrival', { callId: call.callId, reason: parsed.reason });
+    return askForArrival([...ivrMessages.invalidArrival, ...ivrMessages.reenterArrival]);
+  }
+
+  const { at, inFuture } = arrivalDateTime(state.confirmedTrip.origin_departure_at, parsed.time);
+  if (inFuture) {
+    log('arrival_in_future', { callId: call.callId, at });
+    return askForArrival([...ivrMessages.arrivalInFuture, ...ivrMessages.reenterArrival]);
+  }
+
+  const pendingArrival = { time: parsed.time, at };
+  callState.updateCall(call.callId, { stage: STAGE_ARRIVAL_CONFIRM, pendingArrival });
+  log('arrival_pending_confirmation', { callId: call.callId, at });
+  return askToConfirmArrival(pendingArrival);
+};
+
+// Stage "arrival_confirm": 1 = done (for now: log, thank, hang up), 2 = key the arrival time again
+const handleArrivalConfirmation = (call, state) => {
+  if (call.arrivalConfirm === CONFIRM_YES) {
+    const arrival = state.pendingArrival;
+    // Kept in the state for the next steps (complaint record)
+    callState.updateCall(call.callId, { confirmedArrival: arrival, pendingArrival: undefined });
+    return finishCall(call, state, { actualArrival: arrival.at });
+  }
+
+  if (call.arrivalConfirm === CONFIRM_CHANGE) {
+    callState.updateCall(call.callId, { stage: STAGE_ARRIVAL, pendingArrival: undefined });
+    log('arrival_change_requested', { callId: call.callId });
+    return askForArrival(ivrMessages.reenterArrival);
+  }
+
+  // Missing or unexpected key: ask again
+  return askToConfirmArrival(state.pendingArrival);
 };
 
 /**
@@ -616,8 +701,14 @@ const handleReasonConfirmation = async (call, state) => {
  *   stage time_confirm, 2   -> read time again
  *   stage reason            -> code must be an active reason, play its description, ask 1 / 2
  *                              (invalid or unknown code -> say so, read the list again)
- *   stage reason_confirm, 1 -> log all details + trip + reason, thank you, hang up
+ *   stage reason_confirm, 1 -> reason 2 (late departure): ask for the arrival time at the station
+ *                              other reasons: log all details + trip + reason, thank you, hang up
  *   stage reason_confirm, 2 -> read the list and the reason again
+ *   stage arrival           -> normalize to HH:MM, put it on the departure date (next day when
+ *                              more than 12 h earlier than the departure), reject the future,
+ *                              play it, ask 1 / 2 (no schedule lookup)
+ *   stage arrival_confirm, 1 -> log all details + actual arrival, thank you, hang up
+ *   stage arrival_confirm, 2 -> read the arrival time again
  */
 export const handleIvrRequest = async (call) => {
   if (call.hangup) {
@@ -646,6 +737,8 @@ export const handleIvrRequest = async (call) => {
   if (state?.stage === STAGE_TIME_CONFIRM) return handleTimeConfirmation(call, state);
   if (state?.stage === STAGE_REASON) return handleReason(call);
   if (state?.stage === STAGE_REASON_CONFIRM) return handleReasonConfirmation(call, state);
+  if (state?.stage === STAGE_ARRIVAL) return handleArrival(call, state);
+  if (state?.stage === STAGE_ARRIVAL_CONFIRM) return handleArrivalConfirmation(call, state);
 
   if (!state && call.id === undefined) {
     callState.updateCall(call.callId, { stage: STAGE_ID });

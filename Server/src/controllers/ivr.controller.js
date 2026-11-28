@@ -37,6 +37,8 @@ const extractIvrParams = (req) => {
     timeConfirm: asString(params[ivrService.TIME_CONFIRM_VAR]),
     reason: asString(params[ivrService.REASON_VAR]),
     reasonConfirm: asString(params[ivrService.REASON_CONFIRM_VAR]),
+    arrival: asString(params[ivrService.ARRIVAL_VAR]),
+    arrivalConfirm: asString(params[ivrService.ARRIVAL_CONFIRM_VAR]),
   };
 };
 

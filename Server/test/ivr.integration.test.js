@@ -20,10 +20,13 @@ Object.assign(process.env, {
 let app;
 let logs;
 let supabase;
+let clearReasonsCache;
+let REASONS_CACHE_TTL_MS;
 
 before(async () => {
   ({ default: app } = await import('../src/app.js'));
   ({ supabase } = await import('../src/config/supabase.js'));
+  ({ clearReasonsCache, REASONS_CACHE_TTL_MS } = await import('../src/services/reasons.service.js'));
 });
 
 // Fake Supabase for the two lookups used by the IVR:
@@ -33,18 +36,37 @@ before(async () => {
 //   complaint_reasons: .select().eq('is_active', true).order('reason_id')  (rows in reasonRows)
 // stops: { [code]: name }. lines: { [line]: [stop codes it serves] }. dbError: simulate a failure.
 // Route names come from ROUTE_NAMES. reasonsError: a failure of the reasons query only.
+//   hist_stop_trips: .select().eq('trip_key').eq('service_date').or(...).order('stop_sequence')
+//     (stops of the trips given to mockSchedule; see tripStopRows)
 let lookedUpCodes;
 let lineQueries;
 let reasonQueries;
 let coveredDates = [];
 let reasonRows = [];
 let reasonsError = null;
+// hist_stop_trips: queries made, errors to return (one per query, then success),
+// and an optional promise that holds the answer back (to check the caller does not wait)
+let histQueries;
+let histErrors;
+let histGate;
+let histAnswered;
 const mockStops = (stops, dbError = null, lines = {}) => {
   mock.method(supabase, 'from', (table) => {
     const filters = {};
     let orderBy = null;
+    let orFilter = null;
     const result = () => {
       if (dbError) return { data: null, error: dbError };
+      if (table === 'hist_stop_trips') {
+        histQueries.push({ filters: { ...filters }, or: orFilter, orderBy });
+        const answer = () => {
+          histAnswered = true;
+          const error = histErrors.shift();
+          if (error) return { data: null, error };
+          return { data: histRows(filters, orFilter), error: null };
+        };
+        return histGate ? histGate.then(answer) : answer();
+      }
       if (table === 'complaint_reasons') {
         reasonQueries.push({ filters: { ...filters }, orderBy });
         if (reasonsError) return { data: null, error: reasonsError };
@@ -61,6 +83,11 @@ const mockStops = (stops, dbError = null, lines = {}) => {
         return { data: served ? [route] : [], error: null };
       }
       if (table === 'hist_days') {
+        // .in('service_date', [...]) (same-weekday substitute): every covered date of the list
+        if (Array.isArray(filters.service_date)) {
+          const rows = filters.service_date.filter((d) => coveredDates.includes(d));
+          return { data: rows.map((service_date) => ({ service_date })), error: null };
+        }
         const covered = coveredDates.includes(filters.service_date);
         return { data: covered ? { service_date: filters.service_date } : null, error: null };
       }
@@ -74,12 +101,20 @@ const mockStops = (stops, dbError = null, lines = {}) => {
         if (table === 'gtfs_stops') lookedUpCodes.push(val);
         return builder;
       },
+      in: (col, vals) => {
+        filters[col] = vals;
+        return builder;
+      },
       limit: () => {
         if (table === 'gtfs_routes') lineQueries.push({ ...filters });
         return builder;
       },
       order: (col) => {
         orderBy = col;
+        return builder;
+      },
+      or: (expr) => {
+        orFilter = expr;
         return builder;
       },
       maybeSingle: async () => result(),
@@ -95,9 +130,76 @@ const mockStops = (stops, dbError = null, lines = {}) => {
 // trips: [{ trip_key, line, stops: [codes], service_date, origin_sec, direction_id, route_long_name }]
 let rpcCalls;
 const localMs = (s) => Date.parse(`${s.slice(0, 19)}Z`);
+
+// Stops of a trip in the history. Default pattern: origin 100, the trip's stops
+// (10 minutes apart), destination 200 (no pickup). A trip may set its own `pattern`:
+// [{ code, name?, offset (sec after origin), pickup? }]
+let scheduleTrips = [];
+const ORIGIN_STOP = { code: 100, name: 'תחנת מוצא' };
+const DESTINATION_STOP = { code: 200, name: 'תחנת יעד' };
+const STEP_SEC = 600;
+const tripStopRows = (t) => {
+  const pattern = t.pattern ?? [
+    { ...ORIGIN_STOP, offset: 0 },
+    ...t.stops.map((code, i) => ({ code, offset: (i + 1) * STEP_SEC })),
+    { ...DESTINATION_STOP, offset: (t.stops.length + 1) * STEP_SEC, pickup: 1 },
+  ];
+  return pattern.map((s, i) => ({
+    trip_key: t.trip_key,
+    service_date: t.service_date,
+    stop_sequence: i + 1,
+    stop_code: s.code,
+    stop_name: s.name ?? STOPS[s.code] ?? `תחנה ${s.code}`,
+    departure_sec: t.origin_sec + s.offset,
+    pickup_type: s.pickup ?? 0,
+    is_last_stop: i === pattern.length - 1,
+  }));
+};
+// Emulates .or('stop_sequence.eq.1,is_last_stop.is.true,stop_code.eq.<code>')
+const histRows = (filters, orFilter) => {
+  const code = Number(/stop_code\.eq\.(\d+)/.exec(orFilter ?? '')?.[1]);
+  return scheduleTrips
+    .filter((t) => t.trip_key === filters.trip_key && t.service_date === filters.service_date)
+    .flatMap(tripStopRows)
+    .filter((r) => r.stop_sequence === 1 || r.is_last_stop || r.stop_code === code)
+    .sort((a, b) => a.stop_sequence - b.stop_sequence)
+    .map(({ trip_key, service_date, ...row }) => row);
+};
+
+// Fake ivr_submit_complaint (db/complaints.sql) on in-memory users / complaints.
+// submitError: the RPC fails (nothing stored).
+let fakeDb;
+let submitCalls;
+let submitError;
+const fakeSubmit = (params) => {
+  submitCalls.push(params);
+  if (submitError) return { data: null, error: submitError };
+  const stored = fakeDb.complaints.find((c) => c.call_id === params.p_call_id);
+  if (stored) return { data: [{ complaint_id: stored.complaint_id, created: false, user_created: false }], error: null };
+
+  let user = fakeDb.users.find((u) => u.tz === params.p_tz);
+  const userCreated = !user;
+  if (!user) {
+    user = { id: fakeDb.users.length + 1, tz: params.p_tz, phone: params.p_phone, first_name: 'ישראל', last_name: 'ישראלי' };
+    fakeDb.users.push(user);
+  }
+  const { p_tz, p_phone, ...fields } = params;
+  const complaint = {
+    complaint_id: fakeDb.complaints.length + 1,
+    user_id: user.id,
+    ...Object.fromEntries(Object.entries(fields).map(([k, v]) => [k.slice(2), v])),
+    status: 'new', // column defaults
+    updated_at: null,
+  };
+  fakeDb.complaints.push(complaint);
+  return { data: [{ complaint_id: complaint.complaint_id, created: true, user_created: userCreated }], error: null };
+};
+
 const mockSchedule = (trips, covered) => {
   coveredDates = covered;
+  scheduleTrips = trips;
   mock.method(supabase, 'rpc', async (fn, params) => {
+    if (fn === 'ivr_submit_complaint') return fakeSubmit(params);
     rpcCalls.push({ fn, ...params });
     const data = trips
       .map((t) => ({
@@ -137,14 +239,27 @@ beforeEach(() => {
   reasonQueries = [];
   reasonRows = REASONS;
   reasonsError = null;
+  clearReasonsCache();
+  histQueries = [];
+  histErrors = [];
+  histGate = null;
+  histAnswered = false;
+  fakeDb = { users: [], complaints: [] };
+  submitCalls = [];
+  submitError = null;
+  extraParams = {};
   mock.restoreAll();
   mock.method(console, 'log', (msg) => logs.push(String(msg)));
   mock.method(console, 'warn', () => {});
   mock.method(console, 'error', () => {});
 });
 
+// Sent with every request of a test (e.g. ApiTime)
+let extraParams = {};
 const call = (params) =>
-  request(app).get('/api/ivr').query({ token: SECRET, ApiPhone: '0501234567', ...params });
+  request(app)
+    .get('/api/ivr')
+    .query({ token: SECRET, ApiPhone: '0501234567', ...extraParams, ...params });
 
 const ID_OPTIONS = '=ID,no,,5,10,No,yes,no';
 const WELCOME_READ =
@@ -354,7 +469,7 @@ test('POST form body works too', async () => {
   const res = await request(app)
     .post('/api/ivr')
     .type('form')
-    .send({ token: SECRET, ApiCallId: 'c-post' });
+    .send({ token: SECRET, ApiCallId: 'c-post', ApiPhone: '0501234567' });
   assert.equal(res.status, 200);
   assert.equal(res.text, WELCOME_READ);
 });
@@ -539,14 +654,69 @@ test('time: no service on the incident date -> "no trip", asks again', async () 
   assert.equal((await call({ ...params, TIME: '1405' })).text, noTripRead('960', '14:05'));
 });
 
-test('time: date missing from the schedule history -> cannot check, asks again', async () => {
+test('time: date missing and no same-weekday substitute -> apology + hangup, nothing stored', async () => {
   mockSchedule([], []);
   const params = await reachTimeStep('t12');
   assert.equal(
     (await call({ ...params, TIME: '1405' })).text,
-    'read=t-אין אפשרות לבדוק את לוח הזמנים בתאריך זה.t-נא נסה שוב.' + TIME_REENTER
+    'id_list_message=t-מצטערים.t-אין מידע כרגע על התאריך שהוזן&go_to_folder=hangup'
   );
   assert.equal(eventLog('schedule_not_covered').line, '960');
+  assert.equal(submitCalls.length, 0);
+});
+
+test('time: date missing from the history -> schedule of the same weekday a week earlier', async () => {
+  // Incident date (yesterday) is not stored; the same weekday a week earlier is
+  const weekBefore = isoDaysBefore(7);
+  mockSchedule([trip({ trip_key: 7, origin_sec: 14 * H + 5 * 60, service_date: weekBefore })], [weekBefore]);
+  const params = { ...(await reachTimeStep('t16')), TIME: '1405' };
+
+  assert.equal((await call(params)).text, timeConfirmRead('14:05', TO_TA));
+  // First the incident date, then the same window a week earlier
+  assert.deepEqual(
+    rpcCalls.map((c) => [c.p_from, c.p_to]),
+    [
+      [`${YESTERDAY_ISO}T14:03:00`, `${YESTERDAY_ISO}T14:07:00`],
+      [`${weekBefore}T14:03:00`, `${weekBefore}T14:07:00`],
+    ]
+  );
+  assert.equal(eventLog('schedule_substituted').scheduleDate, weekBefore);
+
+  await finishWithReason({ ...params, TIME_CONFIRM: '1' });
+  const entry = eventLog('details_received');
+  assert.equal(entry.tripKey, 7);
+  assert.equal(entry.scheduleDate, weekBefore);
+  // Planned times are moved back to the incident date
+  assert.equal(entry.plannedDeparture, `${YESTERDAY_ISO}T14:05:00`);
+  assert.equal(submitCalls[0].p_planned_departure_at, `${YESTERDAY_ISO}T14:05:00`);
+  assert.equal(submitCalls[0].p_incident_date, YESTERDAY_ISO);
+  // The trip's stops are read on the substitute date
+  assert.equal(histQueries[0].filters.service_date, weekBefore);
+});
+
+test('time: substitute date found but no trip at that time -> "no trip", asks again', async () => {
+  const weekBefore = isoDaysBefore(7);
+  mockSchedule([trip({ trip_key: 7, origin_sec: 9 * H, service_date: weekBefore })], [weekBefore]);
+  const params = await reachTimeStep('t17');
+  assert.equal((await call({ ...params, TIME: '1405' })).text, noTripRead('960', '14:05'));
+  assert.equal(eventLog('no_trip_at_time').scheduleDate, weekBefore);
+});
+
+test('time: nearest same-weekday date wins (one week before over two weeks before)', async () => {
+  const oneWeek = isoDaysBefore(7);
+  const twoWeeks = isoDaysBefore(14);
+  mockSchedule(
+    [
+      trip({ trip_key: 1, origin_sec: 14 * H + 5 * 60, service_date: twoWeeks }),
+      trip({ trip_key: 2, origin_sec: 14 * H + 5 * 60, service_date: oneWeek }),
+    ],
+    [twoWeeks, oneWeek, isoDaysBefore(3)] // a covered date on another weekday is ignored
+  );
+  const params = { ...(await reachTimeStep('t18')), TIME: '1405' };
+  await call(params);
+  assert.equal(eventLog('schedule_substituted').scheduleDate, oneWeek);
+  await finishWithReason({ ...params, TIME_CONFIRM: '1' });
+  assert.equal(eventLog('details_received').tripKey, 2);
 });
 
 test('time: invalid format -> "invalid", asks again without a schedule lookup', async () => {
@@ -645,9 +815,34 @@ test('reason confirm: unexpected key asks to confirm again', async () => {
 });
 
 test('reason: database error -> error message + hangup', async () => {
-  const params = await reachReasonStep('r8');
+  mockSchedule([trip({ trip_key: 7, origin_sec: 14 * H + 5 * 60 })], [YESTERDAY_ISO]);
+  const params = { ...(await reachTimeStep('r8')), TIME: '1405' };
+  await call(params);
   reasonsError = { message: 'connection lost' };
-  assert.equal((await call({ ...params, REASON: '1' })).text, ERROR_HANGUP);
+  assert.equal((await call({ ...params, TIME_CONFIRM: '1' })).text, ERROR_HANGUP);
+});
+
+test('reason: the keyed code is checked against the list just read, without another read', async () => {
+  const params = await reachReasonStep('r10');
+  assert.equal(reasonQueries.length, 1);
+  // Even if the table became unreadable, the code is checked against the list the caller heard
+  reasonsError = { message: 'connection lost' };
+  assert.equal((await call({ ...params, REASON: '3' })).text, reasonConfirmRead('הנהג לא עצר בתחנה'));
+  assert.equal(reasonQueries.length, 1);
+});
+
+test('reason: the list is kept in memory between calls, and read again after the cache time', async () => {
+  await reachReasonStep('r11');
+  await reachReasonStep('r12');
+  assert.equal(reasonQueries.length, 1); // second call used the kept list
+
+  mock.timers.enable({ apis: ['Date'], now: Date.now() + REASONS_CACHE_TTL_MS + 1000 });
+  try {
+    await reachReasonStep('r13');
+  } finally {
+    mock.timers.reset();
+  }
+  assert.equal(reasonQueries.length, 2);
 });
 
 test('reason: no active reason in the table -> error message + hangup', async () => {
@@ -878,12 +1073,14 @@ const reachArrivalStep = async (callId, options) => {
   return { ...params, REASON_CONFIRM: '1' };
 };
 
-// From here on any database access fails the call (error message + hang up)
+// From here on any database access fails the call, except storing the complaint at the end
+// (the trip stops were read earlier, when the trip was confirmed)
 const forbidDatabase = () => {
   mock.method(supabase, 'from', () => {
     throw new Error('no database access expected');
   });
-  mock.method(supabase, 'rpc', async () => {
+  mock.method(supabase, 'rpc', async (fn, params) => {
+    if (fn === 'ivr_submit_complaint') return fakeSubmit(params);
     throw new Error('no database access expected');
   });
 };
@@ -974,4 +1171,244 @@ test('arrival confirm: unexpected key asks to confirm again', async () => {
   const params = { ...(await reachArrivalStep('a8')), ARRIVAL: '1420' };
   await call(params);
   assert.equal((await call({ ...params, ARRIVAL_CONFIRM: '5' })).text, arrivalConfirmRead('14:20'));
+});
+
+// ---------------------------------------------------------------------------------------
+// Storing the complaint (ivr_submit_complaint) at the end of the call
+// ---------------------------------------------------------------------------------------
+
+const SAVE_FAILED =
+  'id_list_message=t-אירעה שגיאה ולא הצלחנו לשמור את התלונה.t-נא נסה שוב מאוחר יותר&go_to_folder=hangup';
+const PHONE_HANGUP =
+  'id_list_message=t-לא ניתן להגיש תלונה ממספר חסוי או לא מזוהה.t-נא התקשר ממספר מזוהה&go_to_folder=hangup';
+
+// Runs a whole call with reason 1 (not late departure). Returns the final answer.
+const completeWithReason1 = async (callId, options) => {
+  const params = { ...(await reachReasonStep(callId, options)), REASON: '1' };
+  await call(params);
+  return call({ ...params, REASON_CONFIRM: '1' });
+};
+
+// Runs a call with reason 2 up to the arrival; returns the params of the last request (14:20 confirmed)
+const lateDepartureFinalParams = async (callId, options) => {
+  const params = { ...(await reachArrivalStep(callId, options)), ARRIVAL: '1420' };
+  assert.equal((await call(params)).text, arrivalConfirmRead('14:20'));
+  return { ...params, ARRIVAL_CONFIRM: '1' };
+};
+
+test('complaint: a new user is created as ישראל ישראלי with the caller phone', async () => {
+  assert.equal((await completeWithReason1('k1')).text, DETAILS_RECEIVED);
+
+  assert.deepEqual(fakeDb.users, [
+    { id: 1, tz: '123456782', phone: '0501234567', first_name: 'ישראל', last_name: 'ישראלי' },
+  ]);
+  assert.equal(fakeDb.complaints[0].user_id, 1);
+  assert.equal(eventLog('details_received').userCreated, true);
+});
+
+test('complaint: an existing user (same tz) is used, not duplicated, phone unchanged', async () => {
+  fakeDb.users.push({ id: 41, tz: '123456782', phone: '0529999999', first_name: 'דנה', last_name: 'כהן' });
+  assert.equal((await completeWithReason1('k2')).text, DETAILS_RECEIVED);
+
+  assert.equal(fakeDb.users.length, 1);
+  assert.equal(fakeDb.users[0].phone, '0529999999');
+  assert.equal(fakeDb.complaints[0].user_id, 41);
+  assert.equal(eventLog('details_received').userCreated, false);
+});
+
+test('complaint: other reason -> all fields stored, both arrival times empty', async () => {
+  assert.equal((await completeWithReason1('k3')).text, DETAILS_RECEIVED);
+
+  assert.equal(submitCalls.length, 1);
+  assert.equal(fakeDb.complaints.length, 1);
+  const { submitted_at, ...stored } = fakeDb.complaints[0];
+  assert.deepEqual(stored, {
+    complaint_id: 1,
+    user_id: 1,
+    call_id: 'k3',
+    incident_date: YESTERDAY_ISO,
+    line_number: '960',
+    waiting_stop_code: 638,
+    waiting_stop_name: 'מחלף חמד',
+    origin_stop_code: 100,
+    origin_stop_name: 'תחנת מוצא',
+    destination_stop_code: 200,
+    destination_stop_name: 'תחנת יעד',
+    reason_id: 1,
+    agency_name: 'אגד',
+    planned_departure_at: `${YESTERDAY_ISO}T14:05:00`,
+    route_desc: null,
+    hist_trip_key: 7,
+    planned_arrival_at: null,
+    actual_arrival_at: null,
+    status: 'new',
+    updated_at: null,
+  });
+  assert.ok(!Number.isNaN(Date.parse(submitted_at)));
+  // status / updated_at are left to the column defaults, never sent
+  assert.ok(!('p_status' in submitCalls[0]) && !('p_updated_at' in submitCalls[0]));
+});
+
+test('complaint: reason 2 -> planned arrival at the waiting stop and keyed arrival stored', async () => {
+  const params = await lateDepartureFinalParams('k4');
+  assert.equal((await call(params)).text, DETAILS_RECEIVED);
+
+  const [stored] = fakeDb.complaints;
+  assert.equal(stored.reason_id, 2);
+  // Trip leaves its origin at 14:05, reaches 638 (2nd stop) 10 minutes later
+  assert.equal(stored.planned_arrival_at, `${YESTERDAY_ISO}T14:15:00`);
+  assert.equal(stored.actual_arrival_at, `${YESTERDAY_ISO}T14:20:00`);
+  assert.equal(stored.status, 'new');
+  assert.equal(stored.updated_at, null);
+  assert.equal(stored.call_id, 'k4');
+});
+
+test('complaint: the trip stops are read once, only origin / last / waiting stop rows', async () => {
+  await completeWithReason1('k5');
+  assert.deepEqual(histQueries, [
+    {
+      filters: { trip_key: 7, service_date: YESTERDAY_ISO },
+      or: 'stop_sequence.eq.1,is_last_stop.is.true,stop_code.eq.638',
+      orderBy: 'stop_sequence',
+    },
+  ]);
+});
+
+test('complaint: circular line -> first boardable visit of the waiting stop', async () => {
+  // 638 is both the origin (boarding) and the last stop (no pickup)
+  const circular = trip({
+    trip_key: 11,
+    origin_sec: 14 * H + 5 * 60,
+    pattern: [
+      { code: 638, offset: 0 },
+      { code: 300, offset: 1200 },
+      { code: 638, offset: 2400, pickup: 1 },
+    ],
+  });
+  const params = await lateDepartureFinalParams('k6', { trips: [circular] });
+  assert.equal((await call(params)).text, DETAILS_RECEIVED);
+
+  const [stored] = fakeDb.complaints;
+  assert.equal(stored.origin_stop_code, 638);
+  assert.equal(stored.destination_stop_code, 638);
+  assert.equal(stored.planned_arrival_at, `${YESTERDAY_ISO}T14:05:00`);
+});
+
+test('complaint: repeated final request (same call_id) -> one complaint, same answer', async () => {
+  const params = await lateDepartureFinalParams('k7');
+  // Two at the same moment, then one more later
+  const [first, second] = await Promise.all([call(params), call(params)]);
+  const third = await call(params);
+
+  for (const res of [first, second, third]) assert.equal(res.text, DETAILS_RECEIVED);
+  assert.equal(submitCalls.length, 1);
+  assert.equal(fakeDb.complaints.length, 1);
+});
+
+test('complaint: a call_id already stored is not stored again (e.g. state lost)', async () => {
+  fakeDb.complaints.push({ complaint_id: 9, call_id: 'k8' });
+  assert.equal((await completeWithReason1('k8')).text, DETAILS_RECEIVED);
+  assert.equal(fakeDb.complaints.length, 1);
+  assert.equal(eventLog('details_received').created, false);
+});
+
+test('complaint: database failure -> "could not store", masked ID only in the log', async () => {
+  submitError = {
+    code: '23514',
+    message: 'new row for relation "complaints" violates check constraint',
+    details: 'Failing row contains (123456782, 0501234567)',
+  };
+  const params = await lateDepartureFinalParams('k9');
+  assert.equal((await call(params)).text, SAVE_FAILED);
+  // Repeated by Yemot: same answer, no second attempt
+  assert.equal((await call(params)).text, SAVE_FAILED);
+  assert.equal(submitCalls.length, 1);
+
+  assert.equal(eventLog('details_received'), undefined);
+  const failure = eventLog('complaint_save_failed');
+  assert.equal(failure.id, '******782');
+  assert.equal(failure.code, '23514');
+  assert.ok(!logs.join('\n').includes('123456782'));
+});
+
+test('complaint: trip stops failed during the call -> read once more at the end', async () => {
+  histErrors = [{ message: 'timeout' }];
+  assert.equal((await completeWithReason1('k10')).text, DETAILS_RECEIVED);
+  assert.equal(histQueries.length, 2);
+  assert.equal(eventLog('trip_stops_prefetch_failed').reason, 'timeout');
+  assert.equal(fakeDb.complaints[0].origin_stop_code, 100);
+});
+
+test('complaint: trip stops cannot be read at all -> "could not store"', async () => {
+  histErrors = [{ message: 'timeout' }, { message: 'timeout' }];
+  assert.equal((await completeWithReason1('k11')).text, SAVE_FAILED);
+  assert.equal(submitCalls.length, 0);
+  assert.equal(eventLog('complaint_save_failed').id, '******782');
+});
+
+test('complaint: trip stops are read while the caller hears the reasons, not at the end', async () => {
+  let release;
+  histGate = new Promise((resolve) => {
+    release = resolve;
+  });
+
+  // The reasons prompt is answered while the trip stops query is still pending
+  const params = { ...(await reachReasonStep('k12')), REASON: '1' };
+  assert.equal(histQueries.length, 1);
+  assert.equal(histAnswered, false);
+
+  release();
+  await call(params);
+  assert.equal((await call({ ...params, REASON_CONFIRM: '1' })).text, DETAILS_RECEIVED);
+  // Not read again at the end
+  assert.equal(histQueries.length, 1);
+});
+
+test('complaint: ApiTime (Unix seconds) is the dial time; it does not replace the keyed TIME', async () => {
+  const dialed = Math.floor(Date.now() / 1000) - 600;
+  extraParams = { ApiTime: String(dialed) };
+  assert.equal((await completeWithReason1('k13')).text, DETAILS_RECEIVED);
+
+  assert.equal(fakeDb.complaints[0].submitted_at, new Date(dialed * 1000).toISOString());
+  assert.equal(eventLog('details_received').time, '14:05');
+});
+
+test('complaint: missing or invalid ApiTime -> server time of the first request', async () => {
+  const start = Date.now();
+  extraParams = { ApiTime: 'abc' };
+  await completeWithReason1('k14');
+  const submitted = Date.parse(fakeDb.complaints[0].submitted_at);
+  assert.ok(submitted >= start - 1000 && submitted <= Date.now());
+});
+
+test('phone: hidden / empty / unrecognized number -> message + hangup before the ID', async () => {
+  for (const [i, phone] of ['', 'Restricted', '12345', '0501234'].entries()) {
+    const res = await call({ ApiCallId: `p1-${i}`, ApiPhone: phone });
+    assert.equal(res.text, PHONE_HANGUP, phone);
+  }
+  const res = await request(app).get('/api/ivr').query({ token: SECRET, ApiCallId: 'p1-none' });
+  assert.equal(res.text, PHONE_HANGUP);
+  assert.equal(eventLog('phone_not_identified').callId, 'p1-0');
+});
+
+test('phone: international and landline numbers are stored as 0 + 8-9 digits', async () => {
+  const { normalizeCallerPhone } = await import('../src/services/users.service.js');
+  assert.equal(normalizeCallerPhone('972501234567'), '0501234567');
+  assert.equal(normalizeCallerPhone('+972-50-1234567'), '0501234567');
+  assert.equal(normalizeCallerPhone('00972501234567'), '0501234567');
+  assert.equal(normalizeCallerPhone('97221234567'), '021234567');
+  assert.equal(normalizeCallerPhone('021234567'), '021234567');
+  assert.equal(normalizeCallerPhone('050-123-4567'), '0501234567');
+  assert.equal(normalizeCallerPhone('15551234567'), null);
+  assert.equal(normalizeCallerPhone(undefined), null);
+
+  extraParams = { ApiPhone: '972501234567' };
+  assert.equal((await completeWithReason1('p2')).text, DETAILS_RECEIVED);
+  assert.equal(fakeDb.users[0].phone, '0501234567');
+});
+
+test('phone: a 9-digit landline can complain', async () => {
+  extraParams = { ApiPhone: '021234567' };
+  assert.equal((await completeWithReason1('p3')).text, DETAILS_RECEIVED);
+  assert.equal(fakeDb.users[0].phone, '021234567');
 });

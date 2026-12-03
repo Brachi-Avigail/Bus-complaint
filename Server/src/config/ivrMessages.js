@@ -39,7 +39,8 @@ export const ivrMessages = Object.freeze({
   reenterTime: ['הקש שוב את שעת היציאה', 'שעות ודקות בארבע ספרות ולאחריו הקש סולמית'],
   invalidTime: ['השעה שהוקשה אינה תקינה', 'נא נסה שוב'],
   timeInFuture: ['השעה שהוקשה עדיין לא הגיעה', 'נא נסה שוב'],
-  scheduleUnavailable: ['אין אפשרות לבדוק את לוח הזמנים בתאריך זה', 'נא נסה שוב'],
+  // No schedule for the incident date and no same-weekday substitute: played, then hang up
+  scheduleUnavailable: ['מצטערים', 'אין מידע כרגע על התאריך שהוזן'],
   // "אין נסיעה לקו 480 מכיוון <origin> לכיוון <destination> בשעה 14:05. נא נסה שוב"
   // ends: { from, to } of the line at the station, or null when it has several directions there
   noTripAtTime: (line, ends, time) => [
@@ -72,6 +73,10 @@ export const ivrMessages = Object.freeze({
   // Played before the time: "<arrivalConfirmPrefix> 14:20 <confirmOptions>"
   arrivalConfirmPrefix: ['שעת ההגעה שהוקשה היא'],
   detailsReceived: ['תודה', 'הפרטים התקבלו'],
+  // The complaint could not be stored (database error)
+  saveFailed: ['אירעה שגיאה ולא הצלחנו לשמור את התלונה', 'נא נסה שוב מאוחר יותר'],
+  // First request of a call from a hidden or unrecognized number: no complaint can be stored
+  phoneNotIdentified: ['לא ניתן להגיש תלונה ממספר חסוי או לא מזוהה', 'נא התקשר ממספר מזוהה'],
   tooManyAttempts: ['מספר הניסיונות הסתיים', 'תודה שפנית אלינו ולהתראות'],
   error: ['אירעה שגיאה במערכת', 'נא נסה שוב מאוחר יותר'],
 });

@@ -82,6 +82,13 @@ export const arrivalDateTime = (departureAt, arrivalTime, now = new Date()) => {
   return { at: msToLocal(atMs), inFuture: atMs > localToMs(israelLocalNow(now)) };
 };
 
+// Moves a local timestamp by whole days ('2026-11-20T14:05:00', 7 -> '2026-11-27T14:05:00')
+export const shiftLocal = (local, days) => msToLocal(localToMs(local) + days * DAY_MS);
+
+// Whole days from one date (YYYY-MM-DD) to another: ('2026-11-20', '2026-11-27') -> 7
+export const daysBetween = (fromDate, toDate) =>
+  Math.round((localToMs(`${toDate}T00:00:00`) - localToMs(`${fromDate}T00:00:00`)) / DAY_MS);
+
 /**
  * From the trips found in the window, keeps the closest one per direction
  * (closest first). One result = unambiguous; several = ask for the direction.

@@ -141,6 +141,8 @@ CREATE TABLE IF NOT EXISTS public.hist_days (
 -- (Postgres pushes their WHERE conditions down into the joins).
 -- Times are seconds after midnight of service_date and may be >= 24:00.
 -- trip_key is the stable trip id (GTFS trip_id changes with every feed).
+-- stop_sequence is 1..num_stops: 1 is the origin, is_last_stop marks the destination.
+-- New columns go at the end (CREATE OR REPLACE VIEW cannot reorder or drop columns).
 CREATE OR REPLACE VIEW public.hist_stop_trips WITH (security_invoker = true) AS
 SELECT sd.service_date,
        tr.trip_key,
@@ -156,7 +158,8 @@ SELECT sd.service_date,
        s.stop_code,
        s.stop_name,
        ps.stop_sequence,
-       ps.pickup_type
+       ps.pickup_type,
+       (ps.stop_sequence = pa.num_stops) AS is_last_stop
 FROM hist_stops s
 JOIN hist_pattern_stops   ps ON ps.stop_key = s.stop_key
 JOIN hist_patterns        pa ON pa.pattern_key = ps.pattern_key

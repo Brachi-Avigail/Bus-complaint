@@ -20,7 +20,8 @@ const extractIvrParams = (req) => {
     phone: asString(params.ApiPhone),
     did: asString(params.ApiDID),
     extension: asString(params.ApiExtension),
-    time: asString(params.ApiTime),
+    // Not "time": that name is the keyed departure time (TIME) below
+    apiTime: asString(params.ApiTime),
     // Docs: hangup=yes. ApiHangup=yes accepted as well, just in case.
     hangup: asString(params.hangup) === 'yes' || asString(params.ApiHangup) === 'yes',
     id: asString(raw),

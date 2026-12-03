@@ -1,0 +1,42 @@
+import { supabase } from '../config/supabase.js';
+import { AppError } from '../utils/AppError.js';
+
+/**
+ * Stores the complaint of an IVR call and its user in one transaction, via the
+ * Postgres function ivr_submit_complaint (db/complaints.sql):
+ *   - user found by tz, or created as 'ישראל' 'ישראלי' with the caller's phone
+ *   - one complaint per callId: a repeated call returns the stored one (created = false)
+ * Times: submittedAt is an ISO instant; incidentDate 'YYYY-MM-DD'; the trip times are
+ * local Israel time 'YYYY-MM-DDTHH:MM:SS'. plannedArrivalAt / actualArrivalAt: reason 2 only, else null.
+ * @returns {Promise<{ complaintId: number, created: boolean, userCreated: boolean }>}
+ * @throws {AppError} 500 on any database error (nothing is stored then).
+ *   The message never contains the row values (Postgres puts them in error.details).
+ */
+export const submitIvrComplaint = async (c) => {
+  const { data, error } = await supabase.rpc('ivr_submit_complaint', {
+    p_call_id: c.callId,
+    p_tz: c.tz,
+    p_phone: c.phone,
+    p_submitted_at: c.submittedAt,
+    p_incident_date: c.incidentDate,
+    p_line_number: c.lineNumber,
+    p_waiting_stop_code: c.waitingStop.code,
+    p_waiting_stop_name: c.waitingStop.name,
+    p_origin_stop_code: c.originStop.code,
+    p_origin_stop_name: c.originStop.name,
+    p_destination_stop_code: c.destinationStop.code,
+    p_destination_stop_name: c.destinationStop.name,
+    p_reason_id: c.reasonId,
+    p_agency_name: c.agencyName,
+    p_planned_departure_at: c.plannedDepartureAt,
+    p_route_desc: c.routeDesc ?? null,
+    p_hist_trip_key: c.histTripKey,
+    p_planned_arrival_at: c.plannedArrivalAt ?? null,
+    p_actual_arrival_at: c.actualArrivalAt ?? null,
+  });
+  if (error) throw new AppError(error.message || 'Database error', 500, { code: error.code });
+
+  const row = Array.isArray(data) ? data[0] : data;
+  if (!row?.complaint_id) throw new AppError('Complaint was not stored', 500);
+  return { complaintId: row.complaint_id, created: row.created, userCreated: row.user_created };
+};

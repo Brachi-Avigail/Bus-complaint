@@ -2,6 +2,7 @@ import { Router } from 'express';
 import rateLimit from 'express-rate-limit';
 import * as ivrController from '../controllers/ivr.controller.js';
 import { ivrAuth } from '../middlewares/ivrAuth.js';
+import { env } from '../config/env.js';
 import { errorResponse } from '../services/ivr.service.js';
 import { sendYemotResponse } from '../utils/yemotResponse.js';
 
@@ -12,7 +13,7 @@ const router = Router();
 // Runs before auth to slow down token guessing.
 const ivrLimiter = rateLimit({
   windowMs: 60 * 1000,
-  limit: 300,
+  limit: env.IVR_RATE_LIMIT,
   standardHeaders: 'draft-7',
   legacyHeaders: false,
   handler: (req, res) => {

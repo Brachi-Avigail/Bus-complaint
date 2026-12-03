@@ -48,13 +48,19 @@ The server refuses to start if a required environment variable is missing.
 
 ```sql
 create table if not exists public.users (
-  id          uuid primary key default gen_random_uuid(),
-  tz          text not null unique,
+  id          bigint primary key,  -- same type as complaints.user_id; default (identity / sequence) as in Supabase
+  tz          text not null unique,                              -- users_id_number_key
   phone       text,
   first_name  text,
-  last_name   text
+  last_name   text,
+  constraint users_id_number_check check (tz ~ '^[0-9]{9}$'),
+  constraint users_phone_check     check (phone ~ '^0[0-9]{8,9}$')  -- set by db/complaints.sql
 );
 ```
+
+The table is not created by the files in `db/`; this is a sketch of the live table.
+Check the real definition in Supabase before relying on it (the `id` type especially).
+The IVR creates users as well (see "Storing the complaint" below).
 
 A unique constraint (for example on `tz`) makes duplicates return **409**.
 To add columns, update `COLUMNS` in `src/services/users.service.js` and the zod schema in `src/schemas/user.schema.js`.
@@ -124,17 +130,18 @@ These example policies open the table to anyone holding the anon key. Restrict t
 ## IVR: Yemot HaMashiach (`/api/ivr`)
 
 Callers dial the system number, hear a welcome prompt and key in their ID (teudat zehut).
-The server validates the ID and, at this stage, only logs it. Nothing is stored yet.
+At the end of the call the complaint (and the user, when the ID is new) is stored in Supabase.
 
 ```
-Yemot (type=api) -> /api/ivr -> rate limit -> ivrAuth -> ivr.controller -> ivr.service -> (future: Supabase)
+Yemot (type=api) -> /api/ivr -> rate limit -> ivrAuth -> ivr.controller -> ivr.service -> Supabase (lines / complaints / users services)
 ```
 
 | File | Role |
 | ---- | ---- |
 | `routes/ivr.routes.js` | Route, rate limit, auth, error handler that always returns a valid Yemot answer |
 | `controllers/ivr.controller.js` | Reads `Api*` params (GET query or POST form) and sends the text answer |
-| `services/ivr.service.js` | Call flow (state machine) and logging. Place for future Supabase calls |
+| `services/ivr.service.js` | Call flow (state machine), logging, storing the complaint at the end |
+| `services/complaints.service.js` | `submitIvrComplaint`: user + complaint in one transaction (SQL `ivr_submit_complaint`) |
 | `services/idValidator.js` | Israeli ID validation (padding + check digit), `maskId` |
 | `services/callStateStore.js` | Failed attempts per `ApiCallId`, in memory, auto-cleanup after 10 minutes |
 | `utils/yemotResponse.js` | Builds Yemot commands (`read`, message + hang up). All syntax in one file |
@@ -143,9 +150,77 @@ Yemot (type=api) -> /api/ivr -> rate limit -> ivrAuth -> ivr.controller -> ivr.s
 
 ### Call flow
 
+0. First request of a call: `ApiPhone` is normalized (`normalizeCallerPhone`, `services/users.service.js`:
+   digits only, `972...` / `+972...` -> `0...`) and must be 0 + 8-9 digits. Hidden, empty or other numbers ->
+   "a complaint cannot be filed from a hidden or unrecognized number", hang up. The phone and the dial time
+   (`ApiTime`, Unix seconds, when valid and within a day of the server clock; otherwise the server clock) are
+   kept in the call state.
 1. New call -> `read` with the welcome prompt ("... and press # to finish"), variable `ID`, at least 5 digits, no max (input ends with `#`), `*` blocked.
 2. Valid `ID` -> play the keyed ID back digit by digit, `read` variable `CONFIRM` (1 digit, only `1` or `2`).
-   - `CONFIRM=1` -> log the ID, play a thank-you message, hang up.
+   - `CONFIRM=1` -> log the ID, then `read` variable `DATE`: the incident date as day + month (DDMM, 4 digits) and `#`.
+     The year is inferred (`services/dateValidator.js`): the date must be within the last 30 days, Israel time,
+     today included. Invalid date or format -> "invalid, try again"; older than 30 days (or a future DDMM,
+     which means last year) -> "up to 30 days back, try again".
+     A valid date is played back ("15 בנובמבר 2026"), `read` variable `DATE_CONFIRM` (only `1` or `2`).
+     `DATE_CONFIRM=2` -> key the date again. `DATE_CONFIRM=1` -> `read` variable `STATION`
+     ("key the station number and press #").
+     When `STATION` arrives: validate it (1-5 digits, not 0, same rules as `GET /api/stops/:code`),
+     look up the stop name with `getStopNameByCode` (`services/stops.service.js`), play
+     "the station you keyed is <name>", `read` variable `STATION_CONFIRM` (only `1` or `2`).
+     - Invalid number or unknown stop -> say so and `read` `STATION` again. DB error -> error message, hang up.
+     - `STATION_CONFIRM=1` -> `read` variable `LINE` ("key the line number and press #").
+       The line must be 1-3 digits, not 0 (leading zeros are dropped: `048` -> `48`), and must stop at the
+       confirmed station: `lineServesStop` (`services/lines.service.js`) checks
+       `gtfs_routes.route_short_name` -> `gtfs_patterns` -> `gtfs_pattern_stops` -> `gtfs_stops.stop_code`
+       (any operator, direction or alternative of the line counts).
+       Invalid number -> "invalid, try again"; line not at the station ->
+       "line <number> does not stop at <stop name>, try again". DB error -> error message, hang up.
+       A valid line is played back, `read` variable `LINE_CONFIRM` (only `1` or `2`).
+       - `LINE_CONFIRM=1` -> `read` variable `TIME`: the planned departure time of the bus from its
+         **origin** (first) stop, then `#`. `*` is allowed as a separator.
+         `services/departureTime.js` normalizes `1405`, `945`, `14*05` (also `14:05`, `14.05`) to `HH:MM`;
+         anything else, or hour > 23 / minute > 59 -> "invalid, try again".
+         Date + time are combined in Asia/Jerusalem; later than now -> "not yet, try again".
+         Then `findTripsByOriginDeparture` (`services/lines.service.js`, SQL `gtfs_trips_by_origin_departure`)
+         looks for a planned trip of the confirmed line that stops at the confirmed station and left its
+         origin within +/- 2 minutes (`TIME_TOLERANCE_MIN`) on the incident date, from the `hist_*` history
+         (service days already resolved per date; trips after midnight, GTFS >= 24:00, count under the
+         calendar date they actually ran).
+         - No trip -> "no trip for line X from <origin> towards <destination> at K, try again"
+           (origin / destination from `route_long_name`, left out when the line has several directions at the station).
+         - Date not in `hist_days` -> the schedule of the nearest stored date on the **same weekday**
+           (7, 14, ... days before or after, up to 5 weeks, `findSameWeekdayScheduleDate`; on a tie the
+           earlier date) is searched instead, and the trip times are moved back to the incident date.
+           The complaint keeps the incident date; the log records `scheduleDate`. Holidays are not
+           taken into account. No such date either -> "sorry, there is no information about the date you keyed", hang up (no complaint is stored).
+         - Trips of several directions match -> `read` variable `DIRECTION` ("towards <destination> press 1, ...").
+         - Otherwise play "the departure time you keyed is 14:05 towards <destination>", `read` `TIME_CONFIRM`.
+           `TIME_CONFIRM=1` -> keep `confirmedTime` + `confirmedTripKey` (hist `trip_key`; GTFS `trip_id`
+           changes daily) in the call state, then `read` variable `REASON`: "key the complaint reason
+           number and press #", followed by every active reason as "<description> press <code>"
+           (`getActiveReasons`, `services/reasons.service.js`: `complaint_reasons` where `is_active = true`,
+           ordered by `reason_id`, kept in memory for 60 seconds (`REASONS_CACHE_TTL_MS`), so a change in the table reaches
+           callers within a minute; the keyed code is checked against the list the caller just heard, kept in the call
+           state, without another read; the code is read digit by digit).
+           No active reason -> error message, hang up.
+           - Code not in that list (unknown or inactive) or not 1-4 digits -> "invalid, try again" + the list again.
+           - Valid code -> "the complaint reason you keyed is <description>", `read` `REASON_CONFIRM`.
+             `REASON_CONFIRM=1` -> keep `confirmedReason` in the call state. Reason 2 ("late departure",
+             `LATE_DEPARTURE_REASON_ID`) -> `read` variable `ARRIVAL` (below). Any other reason -> store the
+             complaint (below), "thank you, details received", hang up.
+             `REASON_CONFIRM=2` -> the reason prompt + list again.
+           - `ARRIVAL` (late departure only): when the bus actually reached the caller's station. Same formats
+             as the departure time. No schedule lookup during the call: only the format and "not in the future"
+             are checked; an arrival earlier than planned is accepted. The time is put on the date of the trip's
+             planned origin departure, or the next day when it is more than 12 hours earlier than that departure
+             (departure 23:50, arrival 00:20) (`arrivalDateTime`, `services/departureTime.js`).
+             Played back, `read` `ARRIVAL_CONFIRM`. `ARRIVAL_CONFIRM=1` -> keep `confirmedArrival` in the call
+             state, store the complaint with both arrival times, thank you, hang up. `ARRIVAL_CONFIRM=2` -> key
+             the arrival time again.
+           `TIME_CONFIRM=2` -> key the time again.
+       - `LINE_CONFIRM=2` -> key the line again.
+     - `STATION_CONFIRM=2` -> "key the station number again and press #", back to `STATION`.
+     Stop names are read with TTS: `.`, `-`, `"` and `'` are replaced by spaces (e.g. "ת. מרכזית" -> "ת מרכזית").
    - `CONFIRM=2` -> "key the ID again and press #", back to the `ID` step.
    The current stage is kept per call on the server, because Yemot resends every value collected
    so far (an old `CONFIRM=2` arrives together with the newly keyed `ID`).
@@ -153,6 +228,22 @@ Yemot (type=api) -> /api/ivr -> rate limit -> ivrAuth -> ivr.controller -> ivr.s
    No limit by default. With `IVR_MAX_ATTEMPTS` > 0: after that many wrong attempts in the same call -> goodbye and hang up.
 4. `hangup=yes` (sent by Yemot when the caller hangs up) -> empty answer, attempt counter cleared.
 5. Any unexpected error -> Hebrew error message and hang up (never a raw 500). Only the error message is logged.
+
+### Storing the complaint
+
+- When the trip is confirmed (`TIME_CONFIRM=1`), `getTripStopsForComplaint` (`services/lines.service.js`)
+  starts reading the trip's origin stop, last stop and planned time at the caller's stop from
+  `hist_stop_trips` (about 3 rows). It is **not awaited**: it runs while the caller hears the reasons, so the
+  end of the call does not wait for it. A circular line visits a stop twice: the first visit where passengers
+  may board counts. If that read failed, it is tried once more at the end.
+- At the end, one RPC, `ivr_submit_complaint` (`db/complaints.sql`), in one transaction: finds the user by
+  `tz` or creates it (`ישראל` `ישראלי`, the caller's phone; an existing user's phone is not changed), and
+  inserts the complaint (`status` `new`, `updated_at` NULL, `call_id` = `ApiCallId`). Reason 2 also stores
+  `planned_arrival_at` and `actual_arrival_at`; other reasons leave both NULL.
+- Success -> "thank you, details received". Failure -> "an error occurred and the complaint could not be
+  stored, try again later"; the log has the masked ID and the error code only.
+- The final answer is kept in the call state (no personal data) for 10 minutes: a request repeated by Yemot
+  gets the same answer, and `call_id` is UNIQUE (`ON CONFLICT DO NOTHING`), so a call stores one complaint.
 
 Example answers:
 
@@ -178,6 +269,7 @@ storage (Redis or a Supabase table). See `services/callStateStore.js`.
 | `IVR_ALLOWED_IPS` | - | Optional comma-separated IP allow list (exact match) |
 | `LOG_FULL_ID` | `false` | `true` logs the full ID (development only). `false` logs `******782` |
 | `IVR_MAX_ATTEMPTS` | `0` | Wrong attempts per call before hanging up. `0` = no limit |
+| `IVR_RATE_LIMIT` | `300` | Requests per minute per IP on `/api/ivr` |
 | `TRUST_PROXY` | - | Express `trust proxy` value behind ngrok / a load balancer (for example `1`). Needed for `IVR_ALLOWED_IPS` |
 
 Auth rules: if both `IVR_SECRET` and `IVR_ALLOWED_IPS` are set, both must pass.
@@ -238,7 +330,7 @@ curl -X POST http://localhost:3000/api/ivr \
 ### Tests
 
 ```bash
-npm test     # node:test + supertest: ID validator, response builders, /api/ivr flow
+npm test     # node:test + supertest: ID validator, response builders, /api/ivr flow (Supabase mocked)
 ```
 
 ### Privacy
@@ -340,6 +432,18 @@ select * from hist_days where service_date = '2026-11-10';
 From Node: `supabase.rpc('gtfs_planned_departures', { p_date, p_stop_code, p_line })`.
 `p_line` = `null` returns all lines at the stop. Trips after midnight that belong to the previous
 service day (GTFS times >= 24:00) are included under the calendar date they actually run.
+
+Both functions read the view `hist_stop_trips` (every trip x service date x stop; filter it, never
+select it whole). To check a departure time from the origin stop:
+
+```sql
+-- Trips of line 480 via stop sign 4170 that left their first stop between 14:03 and 14:07
+select trip_key, origin_departure_at, direction_id, route_long_name
+from gtfs_trips_by_origin_departure(4170, '480', '2026-11-10 14:03', '2026-11-10 14:07');
+```
+
+After changing `db/gtfs_history.sql`, apply it to the database: it runs on every `npm run gtfs:import`
+/ `gtfs:backfill`, or run the file once in the Supabase SQL editor.
 
 Past days come from the daily GTFS archive of the Public Knowledge Workshop (Open Bus Stride):
 `https://openbus-stride-public.s3.eu-west-1.amazonaws.com/gtfs_archive/YYYY/MM/DD/israel-public-transportation.zip`.

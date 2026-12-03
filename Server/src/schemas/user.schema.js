@@ -6,11 +6,13 @@ const tz = z
   .trim()
   .regex(/^\d{5,9}$/, 'tz must contain 5-9 digits');
 
-// Phone: matches DB constraint users_phone_check: starts with 0, 9-10 digits, no dashes
+// Phone: matches DB constraint users_phone_check (db/complaints.sql): starts with 0,
+// 9-10 digits, no dashes
+export const PHONE_PATTERN = /^0\d{8,9}$/;
 const phone = z
   .string()
   .trim()
-  .regex(/^0\d{8,9}$/, 'Phone must start with 0 and contain 9-10 digits only');
+  .regex(PHONE_PATTERN, 'Phone must start with 0 and contain 9-10 digits only');
 
 const name = z.string().trim().min(1, 'Required').max(100);
 

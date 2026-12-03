@@ -1,7 +1,19 @@
 import { supabase } from '../config/supabase.js';
 import { AppError } from '../utils/AppError.js';
+import { PHONE_PATTERN } from '../schemas/user.schema.js';
 
 const TABLE = 'users';
+
+/**
+ * Caller phone as sent by Yemot (ApiPhone) -> users.phone format (users_phone_check).
+ * Digits only; international Israeli numbers (972..., +972..., 00972...) get a leading 0.
+ * '+972-50-1234567' -> '0501234567'. Returns null for a hidden, empty or other number.
+ */
+export const normalizeCallerPhone = (raw) => {
+  let phone = String(raw ?? '').replace(/\D/g, '').replace(/^00/, '');
+  if (phone.startsWith('972')) phone = `0${phone.slice(3)}`;
+  return PHONE_PATTERN.test(phone) ? phone : null;
+};
 const COLUMNS = 'id, tz, phone, first_name, last_name';
 
 // Maps Supabase / PostgREST / Postgres errors to AppError

@@ -18,7 +18,7 @@ const envSchema = z.object({
   CORS_ORIGIN: z.string().default('*'),
 
   // Yemot HaMashiach IVR
-  YEMOT_WELCOME_TEXT: z.string().min(1).default('שלום ברכי ממן היקרה ברוכה הבאה למערכת תלונות אוטובוסים'),
+  YEMOT_WELCOME_TEXT: z.string().min(1).default('שלום וברוכים הבאים למערכת תלונות אוטובוסים'),
   YEMOT_ERROR_TEXT: z.string().min(1).default('אירעה שגיאה אנא נסו שוב מאוחר יותר'),
   // Optional: if set, every Yemot request must include ?key=<value> (api_add_0=key=<value>)
   YEMOT_API_SECRET: z.string().optional(),

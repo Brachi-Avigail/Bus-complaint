@@ -1,3 +1,5 @@
+import { existsSync } from 'node:fs';
+import { fileURLToPath } from 'node:url';
 import express from 'express';
 import cors from 'cors';
 import helmet from 'helmet';
@@ -7,6 +9,11 @@ import apiRoutes from './routes/index.js';
 import yemotRoutes from './routes/yemot.routes.js';
 import { notFound } from './middlewares/notFound.js';
 import { errorHandler } from './middlewares/errorHandler.js';
+import { supabase } from './config/supabase.js';
+
+// Built dashboard (client/dist, created by `npm run build` in client/). Served by this server
+// in production, so the dashboard and the API share one origin (login cookie, live updates).
+const CLIENT_DIST = fileURLToPath(new URL('../../client/dist/', import.meta.url));
 
 const app = express();
 
@@ -35,11 +42,43 @@ app.get('/health', (req, res) => {
   });
 });
 
+// Health check that also runs a tiny database query. An uptime monitor that calls it keeps both
+// the server and the free Supabase project awake (Supabase pauses a free project after 7 idle days).
+app.get('/health/db', async (req, res) => {
+  let error;
+  try {
+    ({ error } = await supabase.from('complaints').select('complaint_id').limit(1));
+  } catch (err) {
+    error = err;
+  }
+  if (error) {
+    console.error('Health check: database query failed:', error.message);
+    return res.status(503).json({ success: false, message: 'Database unavailable' });
+  }
+  res.status(200).json({ success: true, data: { status: 'ok', database: 'ok' } });
+});
+
 // API routes
 app.use('/api', apiRoutes);
 
 // Yemot HaMashiach IVR webhook (plain-text responses, not JSON)
 app.use('/yemot', yemotRoutes);
+
+// Dashboard (only when client/dist exists, e.g. after the production build)
+if (existsSync(CLIENT_DIST)) {
+  // Hashed file names under /assets never change: cache them for a year
+  // fallthrough: false = a missing asset is a 404, never index.html served as a script
+  app.use(
+    '/assets',
+    express.static(`${CLIENT_DIST}assets`, { immutable: true, maxAge: '1y', fallthrough: false })
+  );
+  app.use(express.static(CLIENT_DIST, { index: false }));
+  // Client-side routes (e.g. /dashboard after a refresh) get index.html; API paths keep their 404
+  app.get(/^\/(?!api(\/|$)|yemot(\/|$)|health(\/|$)).*/, (req, res) => {
+    res.set('Cache-Control', 'no-cache');
+    res.sendFile(`${CLIENT_DIST}index.html`);
+  });
+}
 
 // 404 + central error handling (must be last)
 app.use(notFound);

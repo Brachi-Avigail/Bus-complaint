@@ -37,6 +37,32 @@ The server refuses to start if a required environment variable is missing.
 | `SUPABASE_KEY` | yes      | `service_role` key. **Server only. Never commit.**  |
 | `CORS_ORIGIN`  | no       | `*` or comma-separated list of origins              |
 
+## Deploy (one Render web service: API + dashboard)
+
+The server serves the built dashboard from `../client/dist` when that folder exists, so the
+dashboard and the API share one origin (the SameSite=Strict login cookie and the live stream need that).
+Client-side routes get `index.html`; `/api`, `/yemot` and `/health` are never rewritten.
+
+The `package.json` in the repository root holds the deploy scripts:
+
+| Render setting | Value |
+| -------------- | ----- |
+| Root directory | (empty: repository root) |
+| Build command  | `npm run build` (installs and builds `client/`, then installs `Server/` without dev packages) |
+| Start command  | `npm start` |
+| Health check   | `/health` |
+
+Environment variables on the host (values never in Git): `NODE_ENV=production`, `SUPABASE_URL`,
+`SUPABASE_KEY`, `JWT_SECRET` (a new value, not the local one), `CORS_ORIGIN` (the site address,
+e.g. `https://<name>.onrender.com`), `TRUST_PROXY` (e.g. `1`), `IVR_SECRET` and/or `IVR_ALLOWED_IPS`,
+`YEMOT_WELCOME_TEXT`, `YEMOT_ERROR_TEXT`, `LOG_FULL_ID=false`. `PORT` is set by the host.
+Not needed on the host: `DATABASE_URL`, `ADMIN_USERNAME`, `ADMIN_PASSWORD` (local scripts only).
+The dashboard needs no variables there (`VITE_API_URL` stays empty = same origin).
+
+**Keep it awake.** A free instance sleeps after 15 idle minutes and a phone call would then time out.
+Point a free uptime monitor at `GET /health/db` every 10 minutes: it also runs a tiny query, which keeps
+the free Supabase project from pausing after 7 idle days. `503` = the database query failed.
+
 ### Where to find the URL and key in Supabase
 
 1. Open https://supabase.com/dashboard and select the project.

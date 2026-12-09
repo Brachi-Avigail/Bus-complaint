@@ -1,0 +1,12 @@
+{
+  "name": "bus-complaint",
+  "private": true,
+  "description": "Deploy entry point: builds the dashboard (client/) and runs the API server (Server/), which also serves the dashboard",
+  "engines": {
+    "node": "24.x"
+  },
+  "scripts": {
+    "build": "npm ci --include=dev --prefix client && npm run build --prefix client && npm ci --omit=dev --prefix Server",
+    "start": "npm start --prefix Server"
+  }
+}

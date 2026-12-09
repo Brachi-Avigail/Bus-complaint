@@ -33,7 +33,10 @@ export const updateUserSchema = createUserSchema
     message: 'At least one field must be provided',
   });
 
-// Route param :id must be a UUID
+// Route param :id = users.id (bigint): a positive whole number
 export const userIdParamsSchema = z.object({
-  id: z.string().uuid('Invalid user id'),
+  id: z
+    .string()
+    .regex(/^[1-9]\d{0,14}$/, 'Invalid user id')
+    .transform(Number),
 });

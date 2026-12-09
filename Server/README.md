@@ -76,6 +76,17 @@ To add columns, update `COLUMNS` in `src/services/users.service.js` and the zod 
 | PUT    | `/api/users/:id` | 200     | 400, 404, 409 |
 | DELETE | `/api/users/:id` | 204     | 400, 404      |
 | GET    | `/api/stops/:code` | 200   | 400, 404      |
+| POST   | `/api/auth/login`  | 200   | 400, 401, 429 |
+| POST   | `/api/auth/logout` | 204   |               |
+| GET    | `/api/auth/me`     | 200   | 401           |
+| GET    | `/api/complaints`  | 200   | 400, 401      |
+| GET    | `/api/complaints/export` | 200 | 400, 401 |
+| GET    | `/api/complaints/filters` | 200 | 401     |
+| GET    | `/api/complaints/since` | 200 | 400, 401  |
+| GET    | `/api/complaints/stream` | 200 (SSE) | 401, 503 |
+
+`/api/users/*` and `/api/complaints/*` need an admin login (see "Admin dashboard" below).
+`/api/users/:id` takes the numeric `users.id`.
 
 `GET /api/stops/:code` returns the stop name for the number on the stop sign (GTFS `stop_code`,
 1-5 digits): `{ "success": true, "data": { "stop_code": 638, "stop_name": "מחלף חמד" } }`.
@@ -466,3 +477,59 @@ automatically; a night that failed can be filled by hand with `npm run gtfs:back
 - A failed run makes GitHub email the repository owner; every run is also logged in `gtfs_feeds`.
 - If `gtfs.mot.gov.il` refuses the download (it may block servers abroad), the import uses
   today's copy from the archive above.
+
+## Admin dashboard (`/api/auth`, `/api/complaints`)
+
+The React dashboard is in `../client` (see `client/README.md`). Setup, once:
+
+```bash
+npm run db:complaints   # adds complaints.caller_phone, the RPC stores it
+npm run db:admin        # admins table + admin_search_complaints / admin_complaint_filter_options
+npm run create-admin    # first admin from ADMIN_USERNAME / ADMIN_PASSWORD in .env
+```
+
+Without `DATABASE_URL`, paste `db/complaints.sql`, then `db/admin.sql`, into the Supabase SQL editor
+(Dashboard > SQL Editor > New query > Run). Both are safe to run again.
+Rollback: `npm run db:admin:rollback -- --yes` (deletes all admins).
+
+| File | Role |
+| ---- | ---- |
+| `db/admin.sql` | `admins` table; `admin_search_complaints` (filters, sort, paging, total, count per reason in one call); `admin_complaint_filter_options` |
+| `services/auth.service.js` | bcrypt check, JWT (HS256, 8 hours), username normalization (trim, NFC) |
+| `middlewares/requireAdmin.js` | token from the `admin_token` cookie or `Authorization: Bearer`; 401 otherwise |
+| `services/adminComplaints.service.js` | list / export / since / one row, all through the SQL functions |
+| `services/complaintEvents.js` | in-process bus: the IVR publishes a stored complaint, the SSE route sends it |
+| `controllers/complaints.controller.js` | JSON routes + the SSE stream |
+| `scripts/create-admin.js` | `npm run create-admin` |
+
+**Login.** `POST /api/auth/login` `{ "username", "password" }` sets the cookie `admin_token`
+(httpOnly, SameSite=Strict, Path=/api, Secure in production, 8 hours) and returns
+`{ username, expiresAt, token }`. Wrong username and wrong password give the same 401.
+Failed attempts are limited per IP (`LOGIN_RATE_LIMIT`, 15 minutes).
+
+**Why a cookie.** Page scripts cannot read an httpOnly cookie, so an XSS bug cannot steal the token.
+`EventSource` cannot send headers, but it sends cookies: the live stream is authenticated the same way,
+with no token in the URL (URLs end up in logs and browser history). SameSite=Strict blocks
+cross-site requests (CSRF). The dashboard must therefore be served from the same site as the API
+(the Vite proxy in development).
+
+**`GET /api/complaints`** query (all optional, combined with AND): `line`, `operator`,
+`departureTimeFrom` / `departureTimeTo` (HH:mm, planned departure from the origin stop; from > to = over midnight),
+`customerId` (digits, partial match in users.tz), `customerPhone` (digits, partial match in users.phone or
+complaints.caller_phone), `problemDateFrom` / `problemDateTo`, `submittedFrom` / `submittedTo`
+(YYYY-MM-DD, Israel date), `reasonId`, `sortBy` (`customerId`, `customerPhone`, `callerPhone`, `submittedAt`,
+`incidentDate`, `waitingStop`, `line`, `operator`, `originStop`, `destinationStop`, `departureTime`, `reason`,
+`arrivalTime`; default `submittedAt`), `sortDir` (`asc` / `desc`, default `desc`), `page`, `pageSize` (10, 20, 50; default 20).
+Answer: `{ rows, total, page, pageSize, totalPages, stats: { total, byReason: [{ reasonId, description, count }] } }`.
+`stats` covers all filtered rows. Times are Israel local time without a zone (`YYYY-MM-DDTHH:mm:ss`).
+
+**`GET /api/complaints/export`**: same filters and sort, no paging, at most 50,000 rows (`truncated: true` beyond).
+
+**Live updates.** After the IVR stores a new complaint (`created = true`), `GET /api/complaints/stream`
+sends `event: complaint` with the row (same shape as the list), and `event: ping` every 25 seconds
+(the dashboard treats 60 seconds of silence as a dropped stream). `GET /api/complaints/since?afterId=N`
+returns newer complaints, for the dashboard's 30-second fallback. The bus is in memory: with more than
+one server process, a dashboard hears only complaints stored by its own process (the 30-second check
+still finds the rest only while the stream is down; use Supabase Realtime or Postgres LISTEN/NOTIFY
+if the server is scaled out).
+

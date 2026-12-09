@@ -1,6 +1,7 @@
 import express from 'express';
 import cors from 'cors';
 import helmet from 'helmet';
+import cookieParser from 'cookie-parser';
 import { env } from './config/env.js';
 import apiRoutes from './routes/index.js';
 import yemotRoutes from './routes/yemot.routes.js';
@@ -17,11 +18,11 @@ if (env.TRUST_PROXY) {
 
 // Security & parsing
 app.use(helmet());
-app.use(
-  cors({
-    origin: env.CORS_ORIGIN === '*' ? '*' : env.CORS_ORIGIN.split(',').map((o) => o.trim()),
-  })
-);
+// With a list of origins, the browser may send the login cookie (credentials).
+// "*" never allows credentials: the dashboard must then be served from the same site (Vite proxy).
+const corsOrigins = env.CORS_ORIGIN === '*' ? '*' : env.CORS_ORIGIN.split(',').map((o) => o.trim());
+app.use(cors({ origin: corsOrigins, credentials: corsOrigins !== '*' }));
+app.use(cookieParser());
 app.use(express.json({ limit: '100kb' }));
 // Yemot sends POST requests as application/x-www-form-urlencoded
 app.use(express.urlencoded({ extended: false, limit: '100kb' }));

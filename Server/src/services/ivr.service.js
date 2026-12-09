@@ -13,6 +13,7 @@ import {
   getTripStopsForComplaint,
 } from './lines.service.js';
 import { submitIvrComplaint } from './complaints.service.js';
+import { publishComplaintCreated } from './complaintEvents.js';
 import { normalizeCallerPhone } from './users.service.js';
 import { validateIncidentDate, formatHebrewDate } from './dateValidator.js';
 import {
@@ -346,6 +347,8 @@ const saveComplaint = async (call, state, extra) => {
       created: saved.created,
       userCreated: saved.userCreated,
     });
+    // Open admin dashboards get the new complaint. Not awaited: never delays the caller.
+    if (saved.created) publishComplaintCreated(saved.complaintId);
     response = messageAndHangup(ivrMessages.detailsReceived);
   } catch (err) {
     // err.details may hold row values (personal data): only the message and the code

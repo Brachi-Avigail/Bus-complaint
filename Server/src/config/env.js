@@ -42,6 +42,14 @@ const envSchema = z.object({
   IVR_RATE_LIMIT: z.preprocess(emptyToUndefined, z.coerce.number().int().positive().default(300)),
   // Express "trust proxy" (needed behind ngrok / a load balancer for correct req.ip). e.g. 1, true
   TRUST_PROXY: z.preprocess(emptyToUndefined, z.string().optional()),
+
+  // Admin dashboard: secret that signs the login tokens (JWT, HS256). Required except in tests.
+  JWT_SECRET: z.preprocess(
+    emptyToUndefined,
+    z.string().min(32, 'JWT_SECRET must be at least 32 characters').optional()
+  ),
+  // Failed logins per IP per 15 minutes on /api/auth/login
+  LOGIN_RATE_LIMIT: z.preprocess(emptyToUndefined, z.coerce.number().int().positive().default(10)),
 });
 
 const parsed = envSchema.safeParse(process.env);
@@ -53,6 +61,16 @@ if (!parsed.success) {
     console.error(`  - ${issue.path.join('.')}: ${issue.message}`);
   }
   process.exit(1);
+}
+
+if (!parsed.data.JWT_SECRET) {
+  if (parsed.data.NODE_ENV !== 'test') {
+    console.error('Invalid environment variables:');
+    console.error('  - JWT_SECRET: required (at least 32 characters), see .env.example');
+    process.exit(1);
+  }
+  // Tests only: a fixed secret, never used outside NODE_ENV=test
+  parsed.data.JWT_SECRET = 'test-only-jwt-secret-0123456789abcdef';
 }
 
 export const env = Object.freeze(parsed.data);

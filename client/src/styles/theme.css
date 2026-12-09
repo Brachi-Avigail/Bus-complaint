@@ -1,0 +1,30 @@
+/* Design option 1 ("ממשלתי נקי"): white + navy, Assistant, thin-framed cards.
+   Top of the page in the compact layout of option 4. */
+:root {
+  --bg: #f3f5f8;
+  --surface: #ffffff;
+  --text: #18233a;
+  --muted: #566276;          /* 5.9:1 on white */
+  --border: #d6dce5;
+  --row-border: #e6eaf0;
+  --accent: #1f3d7a;         /* navy */
+  --accent-hover: #17305f;
+  --accent-contrast: #ffffff;
+  --focus: #2f6bd8;
+
+  --th-bg: #eef1f6;
+  --th-fg: #34425c;
+  --zebra: #fafbfd;
+  --row-hover: #eef3fc;
+  --new-row: #fff1b8;
+
+  --input-border: #b9c2d0;
+  --radius: 8px;
+  --radius-sm: 6px;
+  --gap: 14px;
+
+  --font: 'Assistant', system-ui, 'Segoe UI', Arial, sans-serif;
+  --fs: 15px;
+  --fs-sm: 14px;
+  --fs-xs: 12.5px;
+}

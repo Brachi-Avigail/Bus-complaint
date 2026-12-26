@@ -15,7 +15,7 @@ import {
 import { submitIvrComplaint } from './complaints.service.js';
 import { publishComplaintCreated } from './complaintEvents.js';
 import { normalizeCallerPhone } from './users.service.js';
-import { validateIncidentDate, formatHebrewDate } from './dateValidator.js';
+import { parseIncidentDateInput, formatHebrewDate, TODAY_KEY } from './dateValidator.js';
 import {
   parseDepartureTime,
   departureWindow,
@@ -29,25 +29,28 @@ import { stopCodeParamsSchema } from '../schemas/stop.schema.js';
 
 // Names of the Yemot variables the caller fills in
 export const ID_VAR = 'ID';
-export const CONFIRM_VAR = 'CONFIRM';
 export const DATE_VAR = 'DATE';
-export const DATE_CONFIRM_VAR = 'DATE_CONFIRM';
 export const STATION_VAR = 'STATION';
-// Separate from CONFIRM: the old CONFIRM=1 (ID step) is resent with every later request
-export const STATION_CONFIRM_VAR = 'STATION_CONFIRM';
 export const LINE_VAR = 'LINE';
-export const LINE_CONFIRM_VAR = 'LINE_CONFIRM';
 export const TIME_VAR = 'TIME';
 export const DIRECTION_VAR = 'DIRECTION';
-export const TIME_CONFIRM_VAR = 'TIME_CONFIRM';
 export const REASON_VAR = 'REASON';
-export const REASON_CONFIRM_VAR = 'REASON_CONFIRM';
 export const ARRIVAL_VAR = 'ARRIVAL';
-export const ARRIVAL_CONFIRM_VAR = 'ARRIVAL_CONFIRM';
+// Menu after the summary: a new variable for every summary played (SUMMARY_1, SUMMARY_2, ...).
+// Yemot resends every value collected so far, so a key pressed at an earlier summary
+// (e.g. 5 = change the station) must not be read as the answer to the next one.
+export const SUMMARY_VAR_PREFIX = 'SUMMARY_';
+export const SUMMARY_VAR_PATTERN = /^SUMMARY_\d+$/;
+const summaryVar = (count) => `${SUMMARY_VAR_PREFIX}${count}`;
 
 // complaint_reasons.reason_id of "late departure" ('יציאה מאוחרת'). Same code as the
 // complaints_arrival_times_by_reason constraint in db/complaints.sql.
 export const LATE_DEPARTURE_REASON_ID = 2;
+
+// complaints.source (db/complaints.sql): confirmed with 1 in the summary, or stored when the
+// call ended after the summary without 1 (hangup, too many attempts)
+export const SOURCE_CONFIRMED = 'confirmed';
+export const SOURCE_HANGUP = 'hangup';
 
 // Reason code keyed on the phone (complaint_reasons.reason_id is a smallint)
 const REASON_PATTERN = /^\d{1,4}$/;
@@ -55,28 +58,25 @@ const REASON_PATTERN = /^\d{1,4}$/;
 // Line number keyed on the phone: 1-3 digits, not 0 (lines with letters cannot be keyed)
 const LINE_PATTERN = /^\d{1,3}$/;
 
-const CONFIRM_YES = '1';
-const CONFIRM_CHANGE = '2';
-
 // Call stages, stored per call. Needed because Yemot resends every value collected
-// so far (e.g. an old CONFIRM=2 arrives together with the newly keyed ID).
+// so far: a value is read only in the stage that asked for it.
 const STAGE_ID = 'id';
-const STAGE_CONFIRM = 'confirm';
 const STAGE_DATE = 'date';
-const STAGE_DATE_CONFIRM = 'date_confirm';
 const STAGE_STATION = 'station';
-const STAGE_STATION_CONFIRM = 'station_confirm';
 const STAGE_LINE = 'line';
-const STAGE_LINE_CONFIRM = 'line_confirm';
 const STAGE_TIME = 'time';
 const STAGE_DIRECTION = 'direction';
-const STAGE_TIME_CONFIRM = 'time_confirm';
 const STAGE_REASON = 'reason';
-const STAGE_REASON_CONFIRM = 'reason_confirm';
 const STAGE_ARRIVAL = 'arrival';
-const STAGE_ARRIVAL_CONFIRM = 'arrival_confirm';
+// Summary of every value + menu (confirm / key everything again / change one value)
+const STAGE_SUMMARY = 'summary';
 // Complaint being stored / stored: every later request of the call gets the same answer
 const STAGE_DONE = 'done';
+
+// Summary menu keys (3-9: CHANGES below)
+const MENU_CONFIRM = '1';
+const MENU_RESTART = '2';
+const MENU_ARRIVAL = '9';
 
 // ApiTime is accepted as the dial time only when it is this close to the server clock
 const MAX_API_TIME_SKEW_MS = 24 * 60 * 60 * 1000;
@@ -84,6 +84,49 @@ const MAX_API_TIME_SKEW_MS = 24 * 60 * 60 * 1000;
 const log = (event, data) => {
   console.log(JSON.stringify({ ts: new Date().toISOString(), source: 'ivr', event, ...data }));
 };
+
+// ---------------------------------------------------------------------------------------
+// Call state (callStateStore, per ApiCallId), besides stage / failedAttempts / callerPhone /
+// submittedAt:
+//   draft         values keyed and checked so far: { id, keyedId, date, dateSource, station,
+//                 line, lineEnds, time, trip, candidates, reason, arrival }
+//   stale         kept values to check again without asking, after a change of a value
+//                 they depend on: 'line', 'time', 'arrival'
+//   tripStops     { key, promise }: stops of draft.trip, read in the background
+//   reasonList    the reasons the caller last heard
+//   summarized    the last complete set played in the summary (+ its tripStops): stored
+//                 when the call ends without key 1
+//   summaryCount  summaries played so far: the menu variable is SUMMARY_<summaryCount>
+// ---------------------------------------------------------------------------------------
+
+const draftOf = (state) => state?.draft ?? {};
+
+// Merges into the draft; an undefined value removes the field
+const patchDraft = (callId, state, patch) => {
+  const draft = { ...draftOf(state), ...patch };
+  for (const [key, value] of Object.entries(patch)) if (value === undefined) delete draft[key];
+  callState.updateCall(callId, { draft });
+  return draft;
+};
+
+const isStale = (state, field) => Boolean(state?.stale?.includes(field));
+
+const markStale = (callId, state, fields) =>
+  callState.updateCall(callId, { stale: [...new Set([...(state?.stale ?? []), ...fields])] });
+
+const markFresh = (callId, state, field) =>
+  callState.updateCall(callId, { stale: (state?.stale ?? []).filter((f) => f !== field) });
+
+const toStage = (callId, stage, response) => {
+  callState.updateCall(callId, { stage });
+  return response;
+};
+
+const isLateDeparture = (reason) => reason?.code === LATE_DEPARTURE_REASON_ID;
+
+// ---------------------------------------------------------------------------------------
+// Prompts
+// ---------------------------------------------------------------------------------------
 
 const askForId = (prompt) =>
   readDigits({
@@ -98,24 +141,8 @@ const askForId = (prompt) =>
     blockZero: false, // IDs may start with 0
   });
 
-// One key: 1 (confirm) or 2 (change)
-const askConfirmOrChange = (prompt, varName) =>
-  readDigits({
-    prompt: [...prompt, ...ivrMessages.confirmOptions],
-    varName,
-    maxDigits: 1,
-    minDigits: 1,
-    timeoutSec: 7,
-    blockAsterisk: true,
-    blockZero: true,
-    allowedDigits: [CONFIRM_YES, CONFIRM_CHANGE],
-  });
-
-// "You keyed 0 3 9 ... To confirm press 1, to change press 2"
-const askToConfirm = (keyedId) =>
-  askConfirmOrChange([...ivrMessages.confirmPrefix, digits(keyedId)], CONFIRM_VAR);
-
-// Incident date as DDMM, input ends with "#". Length is checked by the validator.
+// Incident date as DDMM, or 1 (TODAY_KEY) for today; input ends with "#".
+// Length is checked by the validator.
 const askForDate = (prompt = ivrMessages.enterDate) =>
   readDigits({
     prompt,
@@ -127,13 +154,17 @@ const askForDate = (prompt = ivrMessages.enterDate) =>
     blockZero: false, // days and months may start with 0
   });
 
-// "The date you keyed is 15 בנובמבר 2026. To confirm press 1, to change press 2"
-const askToConfirmDate = (spokenDate) =>
-  askConfirmOrChange([...ivrMessages.dateConfirmPrefix, spokenDate], DATE_CONFIRM_VAR);
-
-// "The station you keyed is <stop name>. To confirm press 1, to change press 2"
-const askToConfirmStation = (stopName) =>
-  askConfirmOrChange([...ivrMessages.stationConfirmPrefix, stopName], STATION_CONFIRM_VAR);
+// Station number: input ends with "#"
+const askForStation = (prompt = ivrMessages.enterStation) =>
+  readDigits({
+    prompt,
+    varName: STATION_VAR,
+    maxDigits: undefined,
+    minDigits: 1,
+    timeoutSec: 10,
+    blockAsterisk: true,
+    blockZero: false,
+  });
 
 // Line number: input ends with "#"
 const askForLine = (prompt = ivrMessages.enterLine) =>
@@ -146,10 +177,6 @@ const askForLine = (prompt = ivrMessages.enterLine) =>
     blockAsterisk: true,
     blockZero: false,
   });
-
-// "The line you keyed is 480. To confirm press 1, to change press 2"
-const askToConfirmLine = (line) =>
-  askConfirmOrChange([...ivrMessages.lineConfirmPrefix, line], LINE_CONFIRM_VAR);
 
 // Planned departure time from the origin stop, input ends with "#".
 // "*" allowed as a separator (14*05). Format is checked by parseDepartureTime.
@@ -180,19 +207,6 @@ const askForDirection = (trips) =>
     allowedDigits: trips.map((_, i) => String(i + 1)),
   });
 
-// "The departure time you keyed is 14:05 towards <destination>. To confirm press 1, to change press 2"
-const askToConfirmTime = ({ time, trip }) => {
-  const destination = tripDestination(trip);
-  return askConfirmOrChange(
-    [
-      ...ivrMessages.timeConfirmPrefix,
-      time,
-      ...(destination ? [ivrMessages.towards(destination)] : []),
-    ],
-    TIME_CONFIRM_VAR
-  );
-};
-
 // Reason code, input ends with "#". The prompt is followed by every active reason:
 // "<description> הקש <code>" (code read digit by digit)
 const askForReason = (reasons, prompt = ivrMessages.enterReason) =>
@@ -209,24 +223,6 @@ const askForReason = (reasons, prompt = ivrMessages.enterReason) =>
     blockZero: false,
   });
 
-// "The complaint reason you keyed is <description>. To confirm press 1, to change press 2"
-const askToConfirmReason = (reason) =>
-  askConfirmOrChange([...ivrMessages.reasonConfirmPrefix, reason.description], REASON_CONFIRM_VAR);
-
-// Reads the active reasons and asks for one. No active reason -> error message + hang up.
-// The list is kept in the call state: the code keyed next is checked against the same list
-// the caller heard, without another read.
-const promptForReason = async (callId, prompt) => {
-  const reasons = await getActiveReasons();
-  if (reasons.length === 0) {
-    log('no_active_reasons', { callId });
-    callState.clearCall(callId);
-    return messageAndHangup(ivrMessages.error);
-  }
-  callState.updateCall(callId, { reasonList: reasons });
-  return askForReason(reasons, prompt);
-};
-
 // Actual arrival time at the caller's station (late departure only), input ends with "#".
 // Same formats as the departure time.
 const askForArrival = (prompt = ivrMessages.enterArrival) =>
@@ -240,9 +236,53 @@ const askForArrival = (prompt = ivrMessages.enterArrival) =>
     blockZero: false,
   });
 
-// "The arrival time you keyed is 14:20. To confirm press 1, to change press 2"
-const askToConfirmArrival = (arrival) =>
-  askConfirmOrChange([...ivrMessages.arrivalConfirmPrefix, arrival.time], ARRIVAL_CONFIRM_VAR);
+// Summary of a complete set + the menu, in one prompt before one read (nothing can be
+// chained after read). The arrival line and key 9 only for a late departure.
+const summaryPrompt = (d) => {
+  const labels = ivrMessages.summaryLabels;
+  const late = isLateDeparture(d.reason);
+  const destination = tripDestination(d.trip);
+  return [
+    ...ivrMessages.summaryIntro,
+    labels.id,
+    digits(d.keyedId),
+    labels.date,
+    formatHebrewDate(d.date),
+    labels.station,
+    d.station.name,
+    labels.line,
+    d.line,
+    labels.time,
+    d.time,
+    ...(destination ? [ivrMessages.towards(destination)] : []),
+    labels.reason,
+    d.reason.description,
+    ...(late ? [labels.arrival, d.arrival.time] : []),
+    ...ivrMessages.summaryMenu(late),
+  ];
+};
+
+// Keys offered in the menu: 9 only for a late departure
+const menuKeys = (d) => [
+  ...['1', '2', '3', '4', '5', '6', '7', '8'],
+  ...(isLateDeparture(d.reason) ? [MENU_ARRIVAL] : []),
+];
+
+const askSummary = (d, count) =>
+  readDigits({
+    prompt: summaryPrompt(d),
+    varName: summaryVar(count),
+    maxDigits: 1,
+    minDigits: 1,
+    timeoutSec: 10,
+    blockAsterisk: true,
+    blockZero: true,
+    allowedDigits: menuKeys(d),
+  });
+
+// ---------------------------------------------------------------------------------------
+// Storing the complaint
+// ---------------------------------------------------------------------------------------
 
 // When the caller dialed (complaints.submitted_at), as an ISO instant. Taken on the first
 // request of the call: ApiTime (Unix time, seconds or milliseconds) when it is valid and
@@ -274,72 +314,84 @@ const readTripStops = async (trip, stopCode) => {
   return shiftDays ? { ...stops, plannedAtStop: shiftLocal(stops.plannedAtStop, shiftDays) } : stops;
 };
 
-// Origin / destination / planned time at the caller's stop of the confirmed trip.
-// Started as soon as the trip is confirmed and NOT awaited there: it runs while the caller
-// listens to the reasons and keys one, so the end of the call does not wait for it.
-const prefetchTripStops = (trip, stopCode) => settle(readTripStops(trip, stopCode));
+const tripStopsKey = (trip, stopCode) => `${trip.trip_key}|${trip.service_date}|${stopCode}`;
 
-// Result of the prefetch; if it failed (or the state has none), one more try now
+// Origin / destination / planned time at the caller's stop of the trip.
+// Started as soon as the trip is known (valid time) and NOT awaited there: it runs while the
+// caller keys the next values, so the end of the call does not wait for it.
+const prefetchTripStops = (trip, stopCode) => ({
+  key: tripStopsKey(trip, stopCode),
+  promise: settle(readTripStops(trip, stopCode)),
+});
+
+// Result of the prefetch; if it failed (or it is not for this trip), one more try now
 const tripStopsFor = async (callId, prefetched, trip, stopCode) => {
-  const result = prefetched ? await prefetched : null;
+  const usable = prefetched?.key === tripStopsKey(trip, stopCode);
+  const result = usable ? await prefetched.promise : null;
   if (result?.ok) return result.value;
   if (result) log('trip_stops_prefetch_failed', { callId, reason: result.error?.message });
   return readTripStops(trip, stopCode);
 };
 
-// Stores user + complaint, logs the outcome, returns the final answer. Never rejects.
-// Success -> "details received"; failure -> "could not store", masked ID in the log.
-const saveComplaint = async (call, state, extra) => {
-  // Read everything before the first await: the state is replaced at the end
-  const trip = state.confirmedTrip;
-  const station = state.confirmedStation;
-  const reason = state.confirmedReason;
-  const isLate = reason.code === LATE_DEPARTURE_REASON_ID;
-  const tz = state.confirmedId;
-  const loggedId = env.LOG_FULL_ID ? tz : maskId(tz);
-  const complaint = {
-    callId: call.callId,
-    tz,
-    phone: state.callerPhone,
-    submittedAt: state.submittedAt,
-    incidentDate: state.confirmedDate,
-    lineNumber: state.confirmedLine,
-    waitingStop: station,
-    reasonId: reason.code,
-    agencyName: trip.agency_name,
-    plannedDepartureAt: trip.origin_departure_at,
-    routeDesc: trip.route_desc,
-    histTripKey: trip.trip_key,
-    actualArrivalAt: isLate ? state.confirmedArrival.at : null,
-  };
-  const details = {
-    callId: call.callId,
-    phone: call.phone,
-    id: loggedId,
-    date: state.confirmedDate,
-    station: station.code,
-    stopName: station.name,
-    line: state.confirmedLine,
-    time: state.confirmedTime,
-    tripKey: state.confirmedTripKey,
-    directionId: trip.direction_id,
-    plannedDeparture: trip.origin_departure_at,
-    // Set only when the schedule of another date (same weekday) was used
-    scheduleDate: trip.schedule_date,
-    reason: reason.code,
-    reasonDescription: reason.description,
-    ...extra,
-  };
-  const prefetched = state.tripStops;
+// Everything saveComplaint needs, copied out of the call state (the state is replaced
+// before the complaint is stored)
+const recordOf = (state) => ({
+  values: state.summarized,
+  tripStops: state.summarized.tripStops,
+  callerPhone: state.callerPhone,
+  submittedAt: state.submittedAt,
+});
 
-  let response;
+// Stores user + complaint, logs the outcome, returns the final answer. Never rejects and
+// does not touch the call state.
+// Success -> "details received"; failure -> "could not store", masked ID in the log.
+const saveComplaint = async (call, record, source) => {
+  let loggedId;
   try {
-    const stops = await tripStopsFor(call.callId, prefetched, trip, station.code);
+    const { values: d } = record;
+    const { trip, station, reason } = d;
+    const isLate = isLateDeparture(reason);
+    const tz = d.id;
+    loggedId = env.LOG_FULL_ID ? tz : maskId(tz);
+    const details = {
+      callId: call.callId,
+      phone: call.phone,
+      id: loggedId,
+      source,
+      date: d.date.date,
+      station: station.code,
+      stopName: station.name,
+      line: d.line,
+      time: d.time,
+      tripKey: trip.trip_key,
+      directionId: trip.direction_id,
+      plannedDeparture: trip.origin_departure_at,
+      // Set only when the schedule of another date (same weekday) was used
+      scheduleDate: trip.schedule_date,
+      reason: reason.code,
+      reasonDescription: reason.description,
+      ...(isLate ? { actualArrival: d.arrival.at } : {}),
+    };
+
+    const stops = await tripStopsFor(call.callId, record.tripStops, trip, station.code);
     const saved = await submitIvrComplaint({
-      ...complaint,
+      callId: call.callId,
+      tz,
+      phone: record.callerPhone,
+      submittedAt: record.submittedAt,
+      incidentDate: d.date.date,
+      lineNumber: d.line,
+      waitingStop: station,
+      reasonId: reason.code,
+      agencyName: trip.agency_name,
+      plannedDepartureAt: trip.origin_departure_at,
+      routeDesc: trip.route_desc,
+      histTripKey: trip.trip_key,
+      actualArrivalAt: isLate ? d.arrival.at : null,
       originStop: stops.origin,
       destinationStop: stops.destination,
       plannedArrivalAt: isLate ? stops.plannedAtStop : null,
+      source,
     });
     log('details_received', {
       ...details,
@@ -349,68 +401,297 @@ const saveComplaint = async (call, state, extra) => {
     });
     // Open admin dashboards get the new complaint. Not awaited: never delays the caller.
     if (saved.created) publishComplaintCreated(saved.complaintId);
-    response = messageAndHangup(ivrMessages.detailsReceived);
+    return messageAndHangup(ivrMessages.detailsReceived);
   } catch (err) {
     // err.details may hold row values (personal data): only the message and the code
     log('complaint_save_failed', {
       callId: call.callId,
       id: loggedId,
+      source,
       reason: err.message,
       code: err.details?.code,
     });
-    response = messageAndHangup(ivrMessages.saveFailed);
+    return messageAndHangup(ivrMessages.saveFailed);
   }
-
-  // Keep only the answer (no personal data) until the TTL expires, for repeated requests
-  callState.clearCall(call.callId);
-  callState.updateCall(call.callId, { stage: STAGE_DONE, finalResponse: response });
-  return response;
 };
 
-// Last step: store the complaint, thank the caller (or say it failed), hang up.
-// A request repeated by Yemot while storing (stage "done") waits for the same answer.
-const finishCall = (call, state, extra = {}) => {
-  const finishing = saveComplaint(call, state, extra);
+// Key 1 in the summary: store the complaint, thank the caller (or say it failed), hang up.
+// The state keeps only stage "done" + the answer (no personal data): a request repeated by
+// Yemot while storing waits for the same answer, and a hangup notice stores nothing more.
+const finishCall = (call, state) => {
+  const record = recordOf(state);
+  callState.clearCall(call.callId);
+  const finishing = saveComplaint(call, record, SOURCE_CONFIRMED).then((response) => {
+    callState.updateCall(call.callId, { stage: STAGE_DONE, finalResponse: response });
+    return response;
+  });
   callState.updateCall(call.callId, { stage: STAGE_DONE, finalResponse: finishing });
   return finishing;
 };
 
-// Station number: input ends with "#"
-const askForStation = (prompt = ivrMessages.enterStation) =>
-  readDigits({
-    prompt,
-    varName: STATION_VAR,
-    maxDigits: undefined,
-    minDigits: 1,
-    timeoutSec: 10,
-    blockAsterisk: true,
-    blockZero: false,
-  });
-
-// Logs the confirmed ID (the user is looked up / created when the complaint is stored)
-const onConfirmedId = async ({ id, call }) => {
-  log('id_received', {
-    callId: call.callId,
-    phone: call.phone,
-    apiTime: call.apiTime,
-    id: env.LOG_FULL_ID ? id : maskId(id),
-  });
+// The caller reached the summary but the call ends without key 1 (hangup, too many attempts):
+// the last summarized set is stored in the background; the answer does not wait for it.
+// Stage "done" is set first, so a repeated hangup notice stores nothing more.
+const storeSummarizedInBackground = (call, state, finalResponse) => {
+  const record = recordOf(state);
+  callState.clearCall(call.callId);
+  callState.updateCall(call.callId, { stage: STAGE_DONE, finalResponse });
+  log('storing_unconfirmed', { callId: call.callId });
+  saveComplaint(call, record, SOURCE_HANGUP); // never rejects; a failure is logged
 };
 
-// Stage "id": validate the keyed ID, then ask for confirmation
-const handleIdEntry = (call) => {
+// Ends the call with a message. If a summary was already played, its set is stored.
+const endCall = (call, state, message) => {
+  const response = messageAndHangup(message);
+  if (state?.summarized) storeSummarizedInBackground(call, state, response);
+  else callState.clearCall(call.callId);
+  return response;
+};
+
+// ---------------------------------------------------------------------------------------
+// Checks shared by a newly keyed value and the re-check after a change
+// ---------------------------------------------------------------------------------------
+
+// The line must stop at the station. Returns { lineEnds } or { response } (say so, ask again).
+const checkLineAtStation = async (callId, line, station) => {
+  const routes = await getLineRoutesAtStop(line, station.code);
+  if (routes.length === 0) {
+    log('line_not_at_station', { callId, line, station: station.code });
+    return {
+      response: askForLine([
+        ...ivrMessages.lineNotAtStation(line, station.name),
+        ...ivrMessages.reenterLine,
+      ]),
+    };
+  }
+  // Origin / destination of the line at this station, for the "no trip" message.
+  // null when its routes there do not share one pair (several directions).
+  const ends = [...new Set(routes.map((r) => JSON.stringify(routeEnds(r.longName))))];
+  return { lineEnds: ends.length === 1 ? JSON.parse(ends[0]) : null };
+};
+
+// Keeps the trip in the draft and starts reading its stops (not awaited). A new trip means
+// the arrival time (late departure) is checked again against its departure.
+const setTrip = (callId, state, time, trip) => {
+  const d = patchDraft(callId, state, { time, trip, candidates: undefined });
+  markFresh(callId, state, 'time');
+  if (state.tripStops?.key !== tripStopsKey(trip, d.station.code)) {
+    callState.updateCall(callId, { tripStops: prefetchTripStops(trip, d.station.code) });
+  }
+  if (d.arrival) markStale(callId, state, ['arrival']);
+};
+
+// The time is dropped and asked again
+const dropTime = (callId, state) => {
+  patchDraft(callId, state, { time: undefined, trip: undefined, candidates: undefined });
+  markFresh(callId, state, 'time');
+};
+
+// Planned trip of the line that stops at the station and left its origin at the time
+// (+/- TIME_TOLERANCE_MIN) on the incident date. Used for a newly keyed time and to check a
+// kept time again. preferDirection: direction_id kept silently when several directions match
+// (undefined = the caller picks). Returns null when the trip is set, otherwise the answer.
+const resolveTrip = async (call, state, time, preferDirection) => {
+  const callId = call.callId;
+  const d = draftOf(state);
+  const date = d.date.date;
+
+  const searchWindow = departureWindow(date, time);
+  if (searchWindow.inFuture) {
+    log('time_in_future', { callId, at: searchWindow.at });
+    dropTime(callId, state);
+    return toStage(
+      callId,
+      STAGE_TIME,
+      askForTime([...ivrMessages.timeInFuture, ...ivrMessages.reenterTime])
+    );
+  }
+
+  const { line } = d;
+  const stationCode = d.station.code;
+  const search = (shiftDays = 0) =>
+    findTripsByOriginDeparture({
+      stopCode: stationCode,
+      line,
+      from: shiftLocal(searchWindow.from, -shiftDays),
+      to: shiftLocal(searchWindow.to, -shiftDays),
+    });
+  let trips = await search();
+
+  if (trips.length === 0) {
+    // Date missing from the history: use the planned schedule of the nearest stored date
+    // on the same weekday. Trip times are moved back to the incident date.
+    const covered = await isScheduleDateCovered(date);
+    const scheduleDate = covered ? null : await findSameWeekdayScheduleDate(date);
+    if (scheduleDate) {
+      const shiftDays = daysBetween(scheduleDate, date);
+      trips = (await search(shiftDays)).map((t) => ({
+        ...t,
+        origin_departure_at: shiftLocal(t.origin_departure_at, shiftDays),
+        schedule_date: scheduleDate,
+        schedule_shift_days: shiftDays,
+      }));
+      log('schedule_substituted', { callId, date, scheduleDate, tripsFound: trips.length });
+    }
+
+    if (trips.length === 0) {
+      const checked = covered || Boolean(scheduleDate);
+      log(checked ? 'no_trip_at_time' : 'schedule_not_covered', {
+        callId,
+        line,
+        station: stationCode,
+        at: searchWindow.at,
+        ...(scheduleDate ? { scheduleDate } : {}),
+      });
+      if (!checked) {
+        // No history for that date and no same-weekday substitute: another time cannot help
+        if (state.summarized) {
+          // After the summary (a change): apologize and ask for another date. The time
+          // is kept and checked against the new date.
+          patchDraft(callId, state, { date: undefined, dateSource: undefined });
+          markStale(callId, state, ['time']);
+          return toStage(
+            callId,
+            STAGE_DATE,
+            askForDate([...ivrMessages.scheduleUnavailable, ...ivrMessages.reenterDate])
+          );
+        }
+        // Before the summary: apologize and hang up (no complaint is stored)
+        return endCall(call, state, ivrMessages.scheduleUnavailable);
+      }
+      dropTime(callId, state);
+      return toStage(
+        callId,
+        STAGE_TIME,
+        askForTime([...ivrMessages.noTripAtTime(line, d.lineEnds, time), ...ivrMessages.reenterTime])
+      );
+    }
+  }
+
+  const candidates = closestTripPerDirection(trips, searchWindow.at);
+  let chosen;
+  if (candidates.length === 1) [chosen] = candidates;
+  else if (preferDirection !== undefined) {
+    chosen = candidates.find((t) => t.direction_id === preferDirection);
+  }
+
+  if (!chosen) {
+    patchDraft(callId, state, { time, trip: undefined, candidates });
+    markFresh(callId, state, 'time');
+    log('time_direction_ambiguous', { callId, line, directions: candidates.length });
+    return toStage(callId, STAGE_DIRECTION, askForDirection(candidates));
+  }
+
+  setTrip(callId, state, time, chosen);
+  log('time_received', { callId, time, tripKey: chosen.trip_key });
+  return null;
+};
+
+// Reads the active reasons and asks for one. No active reason -> error message + hang up.
+// The list is kept in the call state: the code keyed next is checked against the same list
+// the caller heard, without another read.
+const promptForReason = async (call, state, prompt) => {
+  const reasons = await getActiveReasons();
+  if (reasons.length === 0) {
+    log('no_active_reasons', { callId: call.callId });
+    return endCall(call, state, ivrMessages.error);
+  }
+  callState.updateCall(call.callId, { reasonList: reasons, stage: STAGE_REASON });
+  return askForReason(reasons, prompt);
+};
+
+// Plays the summary of the complete draft and keeps it as the set stored without key 1
+const showSummary = (call, state) => {
+  const d = draftOf(state);
+  const count = (state.summaryCount ?? 0) + 1;
+  callState.updateCall(call.callId, {
+    stage: STAGE_SUMMARY,
+    summaryCount: count,
+    stale: [],
+    summarized: { ...d, tripStops: state.tripStops },
+  });
+  log('summary_played', { callId: call.callId, count });
+  return askSummary(d, count);
+};
+
+/**
+ * Next step after a valid value: the first missing value is asked for; values marked stale
+ * (after a change) are checked again without asking, and asked only when no longer valid.
+ * When everything is complete and valid, the summary is played.
+ */
+const advance = async (call, state) => {
+  const callId = call.callId;
+  let d = draftOf(state);
+
+  if (!d.id) return toStage(callId, STAGE_ID, askForId(ivrMessages.enterId));
+  if (!d.date) return toStage(callId, STAGE_DATE, askForDate());
+  if (!d.station) return toStage(callId, STAGE_STATION, askForStation());
+  if (!d.line) return toStage(callId, STAGE_LINE, askForLine());
+
+  if (isStale(state, 'line')) {
+    const result = await checkLineAtStation(callId, d.line, d.station);
+    markFresh(callId, state, 'line');
+    if (result.response) {
+      patchDraft(callId, state, { line: undefined, lineEnds: undefined });
+      return toStage(callId, STAGE_LINE, result.response);
+    }
+    d = patchDraft(callId, state, { lineEnds: result.lineEnds });
+  }
+
+  if (!d.time) return toStage(callId, STAGE_TIME, askForTime());
+  if (isStale(state, 'time') || !d.trip) {
+    const answer = await resolveTrip(call, state, d.time, d.trip?.direction_id);
+    if (answer) return answer;
+    d = draftOf(state);
+  }
+
+  if (!d.reason) return promptForReason(call, state);
+
+  if (isLateDeparture(d.reason)) {
+    if (!d.arrival) return toStage(callId, STAGE_ARRIVAL, askForArrival());
+    if (isStale(state, 'arrival')) {
+      // Same keyed time, put on the date of the (new) trip's departure
+      markFresh(callId, state, 'arrival');
+      const { at, inFuture } = arrivalDateTime(d.trip.origin_departure_at, d.arrival.time);
+      if (inFuture) {
+        log('arrival_in_future', { callId, at });
+        patchDraft(callId, state, { arrival: undefined });
+        return toStage(
+          callId,
+          STAGE_ARRIVAL,
+          askForArrival([...ivrMessages.arrivalInFuture, ...ivrMessages.reenterArrival])
+        );
+      }
+      d = patchDraft(callId, state, { arrival: { time: d.arrival.time, at } });
+    }
+  } else if (d.arrival) {
+    // No longer a late departure: the arrival time is not kept
+    d = patchDraft(callId, state, { arrival: undefined });
+  }
+
+  return showSummary(call, state);
+};
+
+// ---------------------------------------------------------------------------------------
+// Stage handlers: each one checks the keyed value at once (errors are played and the value
+// is asked again, as before); a valid value goes into the draft and the flow moves on.
+// ---------------------------------------------------------------------------------------
+
+// Stage "id"
+const handleIdEntry = (call, state) => {
   if (call.id === undefined) return askForId(ivrMessages.enterId);
 
   const result = validateIsraeliId(call.id);
 
   if (result.valid) {
-    callState.updateCall(call.callId, {
-      stage: STAGE_CONFIRM,
-      pendingId: result.id,
-      keyedId: call.id.trim(),
+    patchDraft(call.callId, state, { id: result.id, keyedId: call.id.trim() });
+    log('id_received', {
+      callId: call.callId,
+      phone: call.phone,
+      apiTime: call.apiTime,
+      id: env.LOG_FULL_ID ? result.id : maskId(result.id),
     });
-    log('id_pending_confirmation', { callId: call.callId });
-    return askToConfirm(call.id.trim());
+    return advance(call, state);
   }
 
   const attempts = callState.recordFailedAttempt(call.callId);
@@ -424,41 +705,18 @@ const handleIdEntry = (call) => {
   });
 
   if (env.IVR_MAX_ATTEMPTS > 0 && attempts >= env.IVR_MAX_ATTEMPTS) {
-    callState.clearCall(call.callId);
-    return messageAndHangup(ivrMessages.tooManyAttempts);
+    return endCall(call, state, ivrMessages.tooManyAttempts);
   }
 
   return askForId([...ivrMessages.invalidId, ...ivrMessages.enterId]);
 };
 
-// Stage "confirm": 1 = accept and ask for the date, 2 = key the ID again
-const handleConfirmation = async (call, state) => {
-  if (call.confirm === CONFIRM_YES) {
-    await onConfirmedId({ id: state.pendingId, call });
-    callState.updateCall(call.callId, {
-      stage: STAGE_DATE,
-      confirmedId: state.pendingId, // kept for the next steps (complaint record)
-      pendingId: undefined,
-      keyedId: undefined,
-    });
-    return askForDate();
-  }
-
-  if (call.confirm === CONFIRM_CHANGE) {
-    callState.updateCall(call.callId, { stage: STAGE_ID, pendingId: undefined, keyedId: undefined });
-    log('id_change_requested', { callId: call.callId });
-    return askForId(ivrMessages.reenterId);
-  }
-
-  // Missing or unexpected key: ask again
-  return askToConfirm(state.keyedId);
-};
-
-// Stage "date": validate DDMM (last 30 days), play it back, ask to confirm
-const handleDate = (call) => {
+// Stage "date": 1 = today, otherwise DDMM within the last 30 days.
+// "Today" is resolved here, once, and kept in the state: a call that passes midnight keeps it.
+const handleDate = (call, state) => {
   if (!call.date) return askForDate();
 
-  const result = validateIncidentDate(call.date);
+  const result = parseIncidentDateInput(call.date);
   if (!result.valid) {
     log('invalid_date', { callId: call.callId, reason: result.reason });
     const message =
@@ -466,37 +724,14 @@ const handleDate = (call) => {
     return askForDate([...message, ...ivrMessages.reenterDate]);
   }
 
-  callState.updateCall(call.callId, { stage: STAGE_DATE_CONFIRM, pendingDate: result });
-  log('date_pending_confirmation', { callId: call.callId, date: result.date });
-  return askToConfirmDate(formatHebrewDate(result));
+  const dateSource = String(call.date).trim() === TODAY_KEY ? 'today' : 'ddmm';
+  patchDraft(call.callId, state, { date: result, dateSource });
+  log('date_received', { callId: call.callId, date: result.date, source: dateSource });
+  return advance(call, state);
 };
 
-// Stage "date_confirm": 1 = accept and ask for the station, 2 = key the date again
-const handleDateConfirmation = (call, state) => {
-  if (call.dateConfirm === CONFIRM_YES) {
-    // Read before updateCall: it mutates this same state object
-    const { date } = state.pendingDate;
-    callState.updateCall(call.callId, {
-      stage: STAGE_STATION,
-      confirmedDate: date,
-      pendingDate: undefined,
-    });
-    log('date_confirmed', { callId: call.callId, date });
-    return askForStation();
-  }
-
-  if (call.dateConfirm === CONFIRM_CHANGE) {
-    callState.updateCall(call.callId, { stage: STAGE_DATE, pendingDate: undefined });
-    log('date_change_requested', { callId: call.callId });
-    return askForDate(ivrMessages.reenterDate);
-  }
-
-  // Missing or unexpected key: ask again
-  return askToConfirmDate(formatHebrewDate(state.pendingDate));
-};
-
-// Stage "station": validate the number, look up the stop name, ask to confirm it
-const handleStation = async (call) => {
+// Stage "station": number valid and known
+const handleStation = async (call, state) => {
   if (!call.station) return askForStation();
 
   // Same rules as GET /api/stops/:code (1-5 digits, not 0)
@@ -516,39 +751,12 @@ const handleStation = async (call) => {
     return askForStation([...ivrMessages.stationNotFound, ...ivrMessages.reenterStation]);
   }
 
-  callState.updateCall(call.callId, {
-    stage: STAGE_STATION_CONFIRM,
-    pendingStation: { code: stopCode, name: stopName },
-  });
-  log('station_pending_confirmation', { callId: call.callId, station: stopCode, stopName });
-  return askToConfirmStation(stopName);
+  patchDraft(call.callId, state, { station: { code: stopCode, name: stopName } });
+  log('station_received', { callId: call.callId, station: stopCode, stopName });
+  return advance(call, state);
 };
 
-// Stage "station_confirm": 1 = accept and ask for the line, 2 = key the station again
-const handleStationConfirmation = (call, state) => {
-  if (call.stationConfirm === CONFIRM_YES) {
-    // Read before updateCall: it mutates this same state object
-    const station = state.pendingStation;
-    callState.updateCall(call.callId, {
-      stage: STAGE_LINE,
-      confirmedStation: station,
-      pendingStation: undefined,
-    });
-    log('station_confirmed', { callId: call.callId, station: station.code });
-    return askForLine();
-  }
-
-  if (call.stationConfirm === CONFIRM_CHANGE) {
-    callState.updateCall(call.callId, { stage: STAGE_STATION, pendingStation: undefined });
-    log('station_change_requested', { callId: call.callId });
-    return askForStation(ivrMessages.reenterStation);
-  }
-
-  // Missing or unexpected key: ask again
-  return askToConfirmStation(state.pendingStation.name);
-};
-
-// Stage "line": validate the number and check the line stops at the confirmed station
+// Stage "line": number valid and the line stops at the station
 const handleLine = async (call, state) => {
   if (!call.line) return askForLine();
 
@@ -558,61 +766,18 @@ const handleLine = async (call, state) => {
   }
   const line = String(Number(call.line)); // "048" -> "48", as stored in route_short_name
 
-  const { code: stationCode, name: stopName } = state.confirmedStation;
-  const routes = await getLineRoutesAtStop(line, stationCode);
-  if (routes.length === 0) {
-    log('line_not_at_station', { callId: call.callId, line, station: stationCode });
-    return askForLine([
-      ...ivrMessages.lineNotAtStation(line, stopName),
-      ...ivrMessages.reenterLine,
-    ]);
-  }
+  const { station } = draftOf(state);
+  const result = await checkLineAtStation(call.callId, line, station);
+  if (result.response) return result.response;
 
-  // Origin / destination of the line at this station, for the "no trip" message.
-  // null when its routes there do not share one pair (several directions).
-  const ends = [...new Set(routes.map((r) => JSON.stringify(routeEnds(r.longName))))];
-  callState.updateCall(call.callId, {
-    stage: STAGE_LINE_CONFIRM,
-    pendingLine: line,
-    pendingLineEnds: ends.length === 1 ? JSON.parse(ends[0]) : null,
-  });
-  log('line_pending_confirmation', { callId: call.callId, line, station: stationCode });
-  return askToConfirmLine(line);
+  patchDraft(call.callId, state, { line, lineEnds: result.lineEnds });
+  markFresh(call.callId, state, 'line');
+  log('line_received', { callId: call.callId, line, station: station.code });
+  return advance(call, state);
 };
 
-// Stage "line_confirm": 1 = ask for the departure time, 2 = key the line again
-const handleLineConfirmation = (call, state) => {
-  if (call.lineConfirm === CONFIRM_YES) {
-    // Read before updateCall: it mutates this same state object
-    const { pendingLine: line, pendingLineEnds: lineEnds } = state;
-    callState.updateCall(call.callId, {
-      stage: STAGE_TIME,
-      confirmedLine: line,
-      confirmedLineEnds: lineEnds,
-      pendingLine: undefined,
-      pendingLineEnds: undefined,
-    });
-    log('line_confirmed', { callId: call.callId, line });
-    return askForTime();
-  }
-
-  if (call.lineConfirm === CONFIRM_CHANGE) {
-    callState.updateCall(call.callId, {
-      stage: STAGE_LINE,
-      pendingLine: undefined,
-      pendingLineEnds: undefined,
-    });
-    log('line_change_requested', { callId: call.callId });
-    return askForLine(ivrMessages.reenterLine);
-  }
-
-  // Missing or unexpected key: ask again
-  return askToConfirmLine(state.pendingLine);
-};
-
-// Stage "time": normalize the keyed time, reject the future, then require a planned trip
-// of the confirmed line that stops at the confirmed station and left its origin at that
-// time (+/- TIME_TOLERANCE_MIN) on the incident date
+// Stage "time": normalize the keyed time, reject the future, require a planned trip.
+// Several directions -> the caller picks one.
 const handleTime = async (call, state) => {
   if (!call.time) return askForTime();
 
@@ -621,128 +786,26 @@ const handleTime = async (call, state) => {
     log('invalid_time', { callId: call.callId, reason: parsed.reason });
     return askForTime([...ivrMessages.invalidTime, ...ivrMessages.reenterTime]);
   }
-  const { time } = parsed;
 
-  const searchWindow = departureWindow(state.confirmedDate, time);
-  if (searchWindow.inFuture) {
-    log('time_in_future', { callId: call.callId, at: searchWindow.at });
-    return askForTime([...ivrMessages.timeInFuture, ...ivrMessages.reenterTime]);
-  }
-
-  const line = state.confirmedLine;
-  const stationCode = state.confirmedStation.code;
-  const search = (shiftDays = 0) =>
-    findTripsByOriginDeparture({
-      stopCode: stationCode,
-      line,
-      from: shiftLocal(searchWindow.from, -shiftDays),
-      to: shiftLocal(searchWindow.to, -shiftDays),
-    });
-  let trips = await search();
-
-  if (trips.length === 0) {
-    // Date missing from the history: use the planned schedule of the nearest stored date
-    // on the same weekday. Trip times are moved back to the incident date.
-    const covered = await isScheduleDateCovered(state.confirmedDate);
-    const scheduleDate = covered ? null : await findSameWeekdayScheduleDate(state.confirmedDate);
-    if (scheduleDate) {
-      const shiftDays = daysBetween(scheduleDate, state.confirmedDate);
-      trips = (await search(shiftDays)).map((t) => ({
-        ...t,
-        origin_departure_at: shiftLocal(t.origin_departure_at, shiftDays),
-        schedule_date: scheduleDate,
-        schedule_shift_days: shiftDays,
-      }));
-      log('schedule_substituted', {
-        callId: call.callId,
-        date: state.confirmedDate,
-        scheduleDate,
-        tripsFound: trips.length,
-      });
-    }
-
-    if (trips.length === 0) {
-      const checked = covered || Boolean(scheduleDate);
-      log(checked ? 'no_trip_at_time' : 'schedule_not_covered', {
-        callId: call.callId,
-        line,
-        station: stationCode,
-        at: searchWindow.at,
-        ...(scheduleDate ? { scheduleDate } : {}),
-      });
-      if (!checked) {
-        // No history for that date and no same-weekday substitute: keying another time
-        // cannot help, so apologize and hang up (no complaint is stored)
-        callState.clearCall(call.callId);
-        return messageAndHangup(ivrMessages.scheduleUnavailable);
-      }
-      return askForTime([
-        ...ivrMessages.noTripAtTime(line, state.confirmedLineEnds, time),
-        ...ivrMessages.reenterTime,
-      ]);
-    }
-  }
-
-  const candidates = closestTripPerDirection(trips, searchWindow.at);
-  if (candidates.length > 1) {
-    callState.updateCall(call.callId, {
-      stage: STAGE_DIRECTION,
-      pendingTime: { time, candidates },
-    });
-    log('time_direction_ambiguous', { callId: call.callId, line, directions: candidates.length });
-    return askForDirection(candidates);
-  }
-
-  const pendingTime = { time, trip: candidates[0] };
-  callState.updateCall(call.callId, { stage: STAGE_TIME_CONFIRM, pendingTime });
-  log('time_pending_confirmation', { callId: call.callId, time, tripKey: candidates[0].trip_key });
-  return askToConfirmTime(pendingTime);
+  const answer = await resolveTrip(call, state, parsed.time, undefined);
+  return answer ?? advance(call, state);
 };
 
 // Stage "direction": the caller picks one of the trips that left at that time
 const handleDirection = (call, state) => {
-  const { time, candidates } = state.pendingTime;
-  const trip = candidates[Number(call.direction) - 1];
+  const { time, candidates } = draftOf(state);
+  const trip = candidates?.[Number(call.direction) - 1];
   if (!/^\d$/.test(call.direction ?? '') || !trip) return askForDirection(candidates);
 
-  const pendingTime = { time, trip };
-  callState.updateCall(call.callId, { stage: STAGE_TIME_CONFIRM, pendingTime });
-  log('time_pending_confirmation', { callId: call.callId, time, tripKey: trip.trip_key });
-  return askToConfirmTime(pendingTime);
-};
-
-// Stage "time_confirm": 1 = keep time + trip, ask for the reason; 2 = key the time again
-const handleTimeConfirmation = async (call, state) => {
-  if (call.timeConfirm === CONFIRM_YES) {
-    // Read before updateCall: it mutates this same state object
-    const { time, trip } = state.pendingTime;
-    // Kept in the state for the next steps (complaint record)
-    callState.updateCall(call.callId, {
-      stage: STAGE_REASON,
-      confirmedTime: time,
-      confirmedTripKey: trip.trip_key,
-      confirmedTrip: trip,
-      tripStops: prefetchTripStops(trip, state.confirmedStation.code),
-      pendingTime: undefined,
-    });
-    log('time_confirmed', { callId: call.callId, time, tripKey: trip.trip_key });
-    return promptForReason(call.callId);
-  }
-
-  if (call.timeConfirm === CONFIRM_CHANGE) {
-    callState.updateCall(call.callId, { stage: STAGE_TIME, pendingTime: undefined });
-    log('time_change_requested', { callId: call.callId });
-    return askForTime(ivrMessages.reenterTime);
-  }
-
-  // Missing or unexpected key: ask again
-  return askToConfirmTime(state.pendingTime);
+  setTrip(call.callId, state, time, trip);
+  log('time_received', { callId: call.callId, time, tripKey: trip.trip_key });
+  return advance(call, state);
 };
 
 // Stage "reason": the code must be one of the reasons the caller just heard (kept in the state;
 // read again only when the state has no list, e.g. after a server restart)
 const handleReason = async (call, state) => {
-  if (!call.reason) return promptForReason(call.callId);
+  if (!call.reason) return promptForReason(call, state);
 
   const reasons = state.reasonList ?? (await getActiveReasons());
   const reason = REASON_PATTERN.test(call.reason)
@@ -751,42 +814,16 @@ const handleReason = async (call, state) => {
 
   if (!reason) {
     log('invalid_reason', { callId: call.callId, inputLength: call.reason.length });
-    return promptForReason(call.callId, [...ivrMessages.invalidReason, ...ivrMessages.reenterReason]);
+    return promptForReason(call, state, [...ivrMessages.invalidReason, ...ivrMessages.reenterReason]);
   }
 
-  callState.updateCall(call.callId, { stage: STAGE_REASON_CONFIRM, pendingReason: reason });
-  log('reason_pending_confirmation', { callId: call.callId, reason: reason.code });
-  return askToConfirmReason(reason);
+  patchDraft(call.callId, state, { reason });
+  log('reason_received', { callId: call.callId, reason: reason.code });
+  return advance(call, state);
 };
 
-// Stage "reason_confirm": 1 = late departure -> ask for the arrival time, other reasons -> store
-// the complaint, thank, hang up; 2 = key the reason again
-const handleReasonConfirmation = async (call, state) => {
-  if (call.reasonConfirm === CONFIRM_YES) {
-    const reason = state.pendingReason;
-    // Kept in the state for the next steps (complaint record)
-    callState.updateCall(call.callId, { confirmedReason: reason, pendingReason: undefined });
-
-    if (reason.code === LATE_DEPARTURE_REASON_ID) {
-      callState.updateCall(call.callId, { stage: STAGE_ARRIVAL });
-      log('reason_confirmed', { callId: call.callId, reason: reason.code });
-      return askForArrival();
-    }
-    return finishCall(call, state);
-  }
-
-  if (call.reasonConfirm === CONFIRM_CHANGE) {
-    callState.updateCall(call.callId, { stage: STAGE_REASON, pendingReason: undefined });
-    log('reason_change_requested', { callId: call.callId });
-    return promptForReason(call.callId, ivrMessages.reenterReason);
-  }
-
-  // Missing or unexpected key: ask again
-  return askToConfirmReason(state.pendingReason);
-};
-
-// Stage "arrival": format and "not in the future" only. No schedule lookup during the call
-// (the planned arrival at the station is not computed here).
+// Stage "arrival" (late departure only): format and "not in the future" only. No schedule
+// lookup during the call (the planned arrival at the station is not computed here).
 const handleArrival = (call, state) => {
   if (!call.arrival) return askForArrival();
 
@@ -796,82 +833,129 @@ const handleArrival = (call, state) => {
     return askForArrival([...ivrMessages.invalidArrival, ...ivrMessages.reenterArrival]);
   }
 
-  const { at, inFuture } = arrivalDateTime(state.confirmedTrip.origin_departure_at, parsed.time);
+  const { at, inFuture } = arrivalDateTime(draftOf(state).trip.origin_departure_at, parsed.time);
   if (inFuture) {
     log('arrival_in_future', { callId: call.callId, at });
     return askForArrival([...ivrMessages.arrivalInFuture, ...ivrMessages.reenterArrival]);
   }
 
-  const pendingArrival = { time: parsed.time, at };
-  callState.updateCall(call.callId, { stage: STAGE_ARRIVAL_CONFIRM, pendingArrival });
-  log('arrival_pending_confirmation', { callId: call.callId, at });
-  return askToConfirmArrival(pendingArrival);
+  patchDraft(call.callId, state, { arrival: { time: parsed.time, at } });
+  markFresh(call.callId, state, 'arrival');
+  log('arrival_received', { callId: call.callId, at });
+  return advance(call, state);
 };
 
-// Stage "arrival_confirm": 1 = store the complaint, thank, hang up; 2 = key the arrival time again
-const handleArrivalConfirmation = (call, state) => {
-  if (call.arrivalConfirm === CONFIRM_YES) {
-    const arrival = state.pendingArrival;
-    // Kept in the state for the next steps (complaint record)
-    callState.updateCall(call.callId, { confirmedArrival: arrival, pendingArrival: undefined });
-    return finishCall(call, state, { actualArrival: arrival.at });
+// Summary keys 3-9: the values removed from the draft, the kept values that depend on them
+// (checked again), the stage and the question
+const CHANGES = {
+  3: {
+    name: 'id',
+    remove: ['id', 'keyedId'],
+    stale: [],
+    stage: STAGE_ID,
+    ask: () => askForId(ivrMessages.reenterId),
+  },
+  // The line does not depend on the date
+  4: {
+    name: 'date',
+    remove: ['date', 'dateSource'],
+    stale: ['time', 'arrival'],
+    stage: STAGE_DATE,
+    ask: () => askForDate(ivrMessages.reenterDate),
+  },
+  5: {
+    name: 'station',
+    remove: ['station'],
+    stale: ['line', 'time', 'arrival'],
+    stage: STAGE_STATION,
+    ask: () => askForStation(ivrMessages.reenterStation),
+  },
+  6: {
+    name: 'line',
+    remove: ['line', 'lineEnds'],
+    stale: ['time', 'arrival'],
+    stage: STAGE_LINE,
+    ask: () => askForLine(ivrMessages.reenterLine),
+  },
+  // The trip is removed too: the caller picks the direction again when several match
+  7: {
+    name: 'time',
+    remove: ['time', 'trip', 'candidates'],
+    stale: ['arrival'],
+    stage: STAGE_TIME,
+    ask: () => askForTime(ivrMessages.reenterTime),
+  },
+  // A new late departure without an arrival asks for it; another reason drops it (advance)
+  8: {
+    name: 'reason',
+    remove: ['reason'],
+    stale: [],
+    stage: STAGE_REASON,
+    ask: (call, state) => promptForReason(call, state, ivrMessages.reenterReason),
+  },
+  9: {
+    name: 'arrival',
+    remove: ['arrival'],
+    stale: [],
+    stage: STAGE_ARRIVAL,
+    ask: () => askForArrival(ivrMessages.reenterArrival),
+  },
+};
+
+// Stage "summary": 1 = store; 2 = clear everything, key it all again; 3-9 = change one value
+const handleSummary = (call, state) => {
+  const d = draftOf(state);
+  const count = state.summaryCount;
+  const key = call.summaryKeys?.[summaryVar(count)];
+
+  // Missing, or not offered (e.g. 9 without a late departure): play the summary again
+  if (!key || !menuKeys(d).includes(key)) return askSummary(d, count);
+
+  if (key === MENU_CONFIRM) return finishCall(call, state);
+
+  if (key === MENU_RESTART) {
+    // summarized is kept: it is stored if the call ends before the next summary
+    callState.updateCall(call.callId, { draft: {}, stale: [], tripStops: undefined, stage: STAGE_ID });
+    log('restart_requested', { callId: call.callId });
+    return askForId(ivrMessages.reenterId);
   }
 
-  if (call.arrivalConfirm === CONFIRM_CHANGE) {
-    callState.updateCall(call.callId, { stage: STAGE_ARRIVAL, pendingArrival: undefined });
-    log('arrival_change_requested', { callId: call.callId });
-    return askForArrival(ivrMessages.reenterArrival);
-  }
-
-  // Missing or unexpected key: ask again
-  return askToConfirmArrival(state.pendingArrival);
+  const change = CHANGES[key];
+  patchDraft(call.callId, state, Object.fromEntries(change.remove.map((f) => [f, undefined])));
+  callState.updateCall(call.callId, { stale: change.stale, stage: change.stage });
+  log('change_requested', { callId: call.callId, value: change.name });
+  return change.ask(call, state);
 };
 
 /**
  * Call flow. Input: normalized call params. Output: Yemot response body.
- *   hangup                  -> clear state, empty answer
+ *   hangup                  -> summary played and not confirmed: store its last set in the
+ *                              background (source "hangup"); done: nothing; else clear the state
  *   stage done              -> the same final answer again (Yemot repeated the request)
  *   hidden / invalid phone  -> "cannot complain from a hidden number", hang up
  *   new call                -> keep the phone and the dial time, welcome + read ID
- *   stage id, valid ID      -> play the ID back, ask 1 (confirm) / 2 (change)
- *   stage id, invalid ID    -> retry (goodbye after IVR_MAX_ATTEMPTS failures, when > 0)
- *   stage confirm, 1        -> log ID, ask for the incident date (DDMM)
- *   stage confirm, 2        -> read ID again
- *   stage date              -> validate (last 30 days), play it, ask 1 / 2
- *                              (invalid or out of range -> ask again)
- *   stage date_confirm, 1   -> ask for the station number
- *   stage date_confirm, 2   -> read date again
- *   stage station           -> validate, look up the stop name, play it, ask 1 / 2
- *                              (invalid or unknown number -> ask again)
- *   stage station_confirm, 1 -> ask for the line number
- *   stage station_confirm, 2 -> read station again
- *   stage line              -> validate, check the line stops at the station, play it, ask 1 / 2
- *                              (invalid number or line not at the station -> ask again)
- *   stage line_confirm, 1   -> ask for the planned departure time from the origin stop
- *   stage line_confirm, 2   -> read line again
- *   stage time              -> normalize to HH:MM, reject the future, find a planned trip
- *                              (line + station + date, origin departure +/- 2 min)
- *                              (invalid, future, no trip or no schedule data -> ask again)
- *                              one direction -> play it, ask 1 / 2; several -> stage direction
- *   stage direction         -> caller picks the destination, then play it, ask 1 / 2
- *   stage time_confirm, 1   -> start reading the trip's origin / destination / planned time at the
- *                              station (not awaited), read the active reasons, ask for a reason code
- *   stage time_confirm, 2   -> read time again
- *   stage reason            -> code must be an active reason, play its description, ask 1 / 2
- *                              (invalid or unknown code -> say so, read the list again)
- *   stage reason_confirm, 1 -> reason 2 (late departure): ask for the arrival time at the station
- *                              other reasons: store user + complaint, thank you, hang up
- *                              (storing failed -> "could not store", hang up)
- *   stage reason_confirm, 2 -> read the list and the reason again
- *   stage arrival           -> normalize to HH:MM, put it on the departure date (next day when
- *                              more than 12 h earlier than the departure), reject the future,
- *                              play it, ask 1 / 2 (no schedule lookup)
- *   stage arrival_confirm, 1 -> store user + complaint with both arrival times, thank you, hang up
- *   stage arrival_confirm, 2 -> read the arrival time again
+ *   id, date, station, line, time, direction, reason, arrival
+ *                           -> check the value at once (invalid -> say so, ask again);
+ *                              valid -> the next missing value, no confirmation per value.
+ *                              A valid time starts reading the trip's stops (not awaited).
+ *   all values complete     -> summary of everything + menu (stage summary)
+ *   summary 1               -> store user + complaint, thank you, hang up
+ *   summary 2               -> clear every value, ask for the ID again
+ *   summary 3-9             -> ask for that value again; the values depending on it are checked
+ *                              again (asked only when no longer valid), then the summary again
  */
 export const handleIvrRequest = async (call) => {
   if (call.hangup) {
-    if (call.callId) callState.clearCall(call.callId);
+    if (call.callId) {
+      const state = callState.getCall(call.callId);
+      if (state?.stage === STAGE_DONE) {
+        // Already confirmed / stored: keep "done" until the TTL, store nothing more
+      } else if (state?.summarized) {
+        storeSummarizedInBackground(call, state, emptyResponse());
+      } else {
+        callState.clearCall(call.callId);
+      }
+    }
     log('hangup', { callId: call.callId });
     return emptyResponse();
   }
@@ -882,13 +966,13 @@ export const handleIvrRequest = async (call) => {
     return messageAndHangup(ivrMessages.error);
   }
 
-  const state = callState.getCall(call.callId);
+  const existing = callState.getCall(call.callId);
 
-  if (state?.stage === STAGE_DONE) return state.finalResponse;
+  if (existing?.stage === STAGE_DONE) return existing.finalResponse;
 
   // First request of the call (or the state was lost): the complaint needs the caller's
   // phone, so hidden / unrecognized numbers are stopped before anything is keyed
-  if (!state?.callerPhone) {
+  if (!existing?.callerPhone) {
     const callerPhone = normalizeCallerPhone(call.phone);
     if (!callerPhone) {
       log('phone_not_identified', { callId: call.callId, phoneLength: call.phone?.length ?? 0 });
@@ -897,30 +981,37 @@ export const handleIvrRequest = async (call) => {
     }
     callState.updateCall(call.callId, { callerPhone, submittedAt: callStartTime(call.apiTime) });
   }
+  const state = callState.getCall(call.callId);
 
-  if (state?.stage === STAGE_CONFIRM) return handleConfirmation(call, state);
-  if (state?.stage === STAGE_DATE) return handleDate(call);
-  if (state?.stage === STAGE_DATE_CONFIRM) return handleDateConfirmation(call, state);
-  if (state?.stage === STAGE_STATION) return handleStation(call);
-  if (state?.stage === STAGE_STATION_CONFIRM) return handleStationConfirmation(call, state);
-  if (state?.stage === STAGE_LINE) return handleLine(call, state);
-  if (state?.stage === STAGE_LINE_CONFIRM) return handleLineConfirmation(call, state);
-  if (state?.stage === STAGE_TIME) return handleTime(call, state);
-  if (state?.stage === STAGE_DIRECTION) return handleDirection(call, state);
-  if (state?.stage === STAGE_TIME_CONFIRM) return handleTimeConfirmation(call, state);
-  if (state?.stage === STAGE_REASON) return handleReason(call, state);
-  if (state?.stage === STAGE_REASON_CONFIRM) return handleReasonConfirmation(call, state);
-  if (state?.stage === STAGE_ARRIVAL) return handleArrival(call, state);
-  if (state?.stage === STAGE_ARRIVAL_CONFIRM) return handleArrivalConfirmation(call, state);
+  switch (existing?.stage) {
+    case STAGE_DATE:
+      return handleDate(call, state);
+    case STAGE_STATION:
+      return handleStation(call, state);
+    case STAGE_LINE:
+      return handleLine(call, state);
+    case STAGE_TIME:
+      return handleTime(call, state);
+    case STAGE_DIRECTION:
+      return handleDirection(call, state);
+    case STAGE_REASON:
+      return handleReason(call, state);
+    case STAGE_ARRIVAL:
+      return handleArrival(call, state);
+    case STAGE_SUMMARY:
+      return handleSummary(call, state);
+    default:
+      break;
+  }
 
-  if (!state && call.id === undefined) {
+  if (!existing && call.id === undefined) {
     callState.updateCall(call.callId, { stage: STAGE_ID });
     log('call_started', { callId: call.callId, phone: call.phone });
     return askForId([...ivrMessages.welcome, ...ivrMessages.enterId]);
   }
 
   // Stage "id" (also used when the state was lost, e.g. after a server restart)
-  return handleIdEntry(call);
+  return handleIdEntry(call, state);
 };
 
 // Response used when anything unexpected fails

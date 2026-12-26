@@ -8,6 +8,8 @@ import { AppError } from '../utils/AppError.js';
  *   - one complaint per callId: a repeated call returns the stored one (created = false)
  * Times: submittedAt is an ISO instant; incidentDate 'YYYY-MM-DD'; the trip times are
  * local Israel time 'YYYY-MM-DDTHH:MM:SS'. plannedArrivalAt / actualArrivalAt: reason 2 only, else null.
+ * source: 'confirmed' (key 1 in the summary, the default) or 'hangup' (the call ended after the
+ * summary without key 1).
  * @returns {Promise<{ complaintId: number, created: boolean, userCreated: boolean }>}
  * @throws {AppError} 500 on any database error (nothing is stored then).
  *   The message never contains the row values (Postgres puts them in error.details).
@@ -33,6 +35,7 @@ export const submitIvrComplaint = async (c) => {
     p_hist_trip_key: c.histTripKey,
     p_planned_arrival_at: c.plannedArrivalAt ?? null,
     p_actual_arrival_at: c.actualArrivalAt ?? null,
+    p_source: c.source ?? 'confirmed',
   });
   if (error) throw new AppError(error.message || 'Database error', 500, { code: error.code });
 

@@ -70,6 +70,14 @@ ALTER TABLE public.complaints DROP CONSTRAINT IF EXISTS complaints_caller_phone_
 ALTER TABLE public.complaints ADD CONSTRAINT complaints_caller_phone_check
   CHECK (caller_phone IS NULL OR caller_phone ~ '^0[0-9]{8,9}$');
 
+-- How the complaint was filed: 'confirmed' = the caller pressed 1 in the IVR summary;
+-- 'hangup' = the caller heard the summary (every value complete and valid) but the call
+-- ended without 1, and the last summarized set was stored. Existing rows become 'confirmed'.
+ALTER TABLE public.complaints ADD COLUMN IF NOT EXISTS source text NOT NULL DEFAULT 'confirmed';
+ALTER TABLE public.complaints DROP CONSTRAINT IF EXISTS complaints_source_check;
+ALTER TABLE public.complaints ADD CONSTRAINT complaints_source_check
+  CHECK (source IN ('confirmed', 'hangup'));
+
 -- Tables created by the first version: updated_at was NOT NULL DEFAULT now()
 ALTER TABLE public.complaints
   ALTER COLUMN updated_at DROP NOT NULL,
@@ -107,10 +115,14 @@ CREATE OR REPLACE TRIGGER complaints_set_updated_at
 --   1. call_id already stored (Yemot resent the last request) -> returns it, created = false
 --   2. user by tz; a new tz is created as 'ישראל' 'ישראלי' with the caller's phone
 --      (the phone of an existing user is not changed)
---   3. inserts the complaint (status 'new', updated_at NULL, caller_phone = p_phone)
+--   3. inserts the complaint (status 'new', updated_at NULL, caller_phone = p_phone,
+--      source = p_source: 'confirmed' or 'hangup')
 -- Any failure (e.g. a check constraint) rolls back both the user and the complaint.
 -- ON CONFLICT covers two requests of the same call / the same tz at the same moment.
 -- SECURITY INVOKER: runs with the caller's (service_role) rights on users and complaints.
+-- The version without p_source is dropped first (a new argument would add an overload).
+DROP FUNCTION IF EXISTS public.ivr_submit_complaint(text, text, text, timestamptz, date, text, integer, text,
+  integer, text, integer, text, smallint, text, timestamp, text, integer, timestamp, timestamp);
 CREATE OR REPLACE FUNCTION public.ivr_submit_complaint(
   p_call_id                text,
   p_tz                     text,
@@ -130,7 +142,8 @@ CREATE OR REPLACE FUNCTION public.ivr_submit_complaint(
   p_route_desc             text,
   p_hist_trip_key          integer,
   p_planned_arrival_at     timestamp,
-  p_actual_arrival_at      timestamp
+  p_actual_arrival_at      timestamp,
+  p_source                 text DEFAULT 'confirmed'
 )
 RETURNS TABLE (complaint_id bigint, created boolean, user_created boolean)
 LANGUAGE plpgsql
@@ -161,13 +174,13 @@ BEGIN
     waiting_stop_code, waiting_stop_name, origin_stop_code, origin_stop_name,
     destination_stop_code, destination_stop_name, reason_id, agency_name,
     planned_departure_at, route_desc, hist_trip_key, planned_arrival_at, actual_arrival_at,
-    call_id, caller_phone
+    call_id, caller_phone, source
   ) VALUES (
     v_user_id, COALESCE(p_submitted_at, now()), p_incident_date, p_line_number,
     p_waiting_stop_code, p_waiting_stop_name, p_origin_stop_code, p_origin_stop_name,
     p_destination_stop_code, p_destination_stop_name, p_reason_id, p_agency_name,
     p_planned_departure_at, p_route_desc, p_hist_trip_key, p_planned_arrival_at, p_actual_arrival_at,
-    p_call_id, p_phone
+    p_call_id, p_phone, COALESCE(p_source, 'confirmed')
   )
   ON CONFLICT (call_id) DO NOTHING
   RETURNING c.complaint_id INTO v_complaint_id;
@@ -194,7 +207,7 @@ REVOKE ALL ON FUNCTION public.complaints_set_updated_at() FROM PUBLIC;
 DO $$
 DECLARE
   submit_fn text := 'public.ivr_submit_complaint(text, text, text, timestamptz, date, text, integer, text, '
-                    'integer, text, integer, text, smallint, text, timestamp, text, integer, timestamp, timestamp)';
+                    'integer, text, integer, text, smallint, text, timestamp, text, integer, timestamp, timestamp, text)';
 BEGIN
   EXECUTE format('REVOKE ALL ON FUNCTION %s FROM PUBLIC', submit_fn);
   IF EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'anon') THEN

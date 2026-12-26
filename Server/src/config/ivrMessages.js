@@ -9,29 +9,29 @@ export const ivrMessages = Object.freeze({
   enterId: ['נא הקש מספר תעודת זהות ולסיום הקש סולמית'],
   reenterId: ['הקש שוב תעודת זהות ולסיום הקש סולמית'],
   invalidId: ['מספר תעודת הזהות שהוקש אינו תקין', 'נא נסה שוב'],
-  // Played around the keyed ID: "<confirmPrefix> 0 3 9 ... <confirmOptions>"
-  confirmPrefix: ['מספר תעודת הזהות שהוקש הינו'],
-  confirmOptions: ['לאישור הקש אחת', 'לשינוי הקש שתיים'],
-  idReceived: ['תודה', 'מספר תעודת הזהות שלך התקבל'],
-  enterDate: ['נא הקש את התאריך בו קרתה הבעיה', 'יום וחודש בארבע ספרות ולאחריו הקש סולמית'],
-  reenterDate: ['הקש שוב את התאריך', 'יום וחודש בארבע ספרות ולאחריו הקש סולמית'],
+  enterDate: [
+    'נא הקש את התאריך בו קרתה הבעיה',
+    'אם הבעיה הייתה היום הקש אחת',
+    'אחרת הקש יום וחודש בארבע ספרות',
+    'ולאחר מכן הקש סולמית',
+  ],
+  reenterDate: [
+    'הקש שוב את התאריך',
+    'אם הבעיה הייתה היום הקש אחת',
+    'אחרת הקש יום וחודש בארבע ספרות',
+    'ולאחר מכן הקש סולמית',
+  ],
   invalidDate: ['התאריך שהוקש אינו תקין', 'נא נסה שוב'],
   dateOutOfRange: ['ניתן לדווח על תקלה עד שלושים יום אחורה', 'נא נסה שוב'],
-  // Played before the date: "<dateConfirmPrefix> 15 בנובמבר 2026 <confirmOptions>"
-  dateConfirmPrefix: ['התאריך שהוקש הוא'],
   enterStation: ['אנא הקש את מספר התחנה של התחנה בה המתנת לאוטובוס ולסיום הקש סולמית'],
   reenterStation: ['הקש שוב מספר תחנה ולסיום הקש סולמית'],
   invalidStation: ['מספר התחנה שהוקש אינו תקין', 'נא נסה שוב'],
   stationNotFound: ['מספר התחנה שהוקש לא נמצא', 'נא נסה שוב'],
-  // Played before the stop name: "<stationConfirmPrefix> <stop name> <confirmOptions>"
-  stationConfirmPrefix: ['התחנה שהוקשה היא'],
   enterLine: ['נא הקש את מספר הקו ולאחריו הקש סולמית'],
   reenterLine: ['הקש שוב את מספר הקו ולאחריו הקש סולמית'],
   invalidLine: ['מספר הקו שהוקש אינו תקין', 'נא נסה שוב'],
   // "קו 999 אינו עובר בתחנה מחלף חמד. נא נסה שוב"
   lineNotAtStation: (line, stopName) => [`קו ${line} אינו עובר בתחנה ${stopName}`, 'נא נסה שוב'],
-  // Played before the line number: "<lineConfirmPrefix> 480 <confirmOptions>"
-  lineConfirmPrefix: ['מספר הקו שהוקש הוא'],
   enterTime: [
     'נא הקש את שעת היציאה המתוכננת של האוטובוס מתחנת המוצא',
     'שעות ודקות בארבע ספרות ולאחריו הקש סולמית',
@@ -39,7 +39,8 @@ export const ivrMessages = Object.freeze({
   reenterTime: ['הקש שוב את שעת היציאה', 'שעות ודקות בארבע ספרות ולאחריו הקש סולמית'],
   invalidTime: ['השעה שהוקשה אינה תקינה', 'נא נסה שוב'],
   timeInFuture: ['השעה שהוקשה עדיין לא הגיעה', 'נא נסה שוב'],
-  // No schedule for the incident date and no same-weekday substitute: played, then hang up
+  // No schedule for the incident date and no same-weekday substitute: played, then hang up.
+  // After the summary (a change), followed by reenterDate instead of hanging up.
   scheduleUnavailable: ['מצטערים', 'אין מידע כרגע על התאריך שהוזן'],
   // "אין נסיעה לקו 480 מכיוון <origin> לכיוון <destination> בשעה 14:05. נא נסה שוב"
   // ends: { from, to } of the line at the station, or null when it has several directions there
@@ -52,16 +53,12 @@ export const ivrMessages = Object.freeze({
   // Several directions left at that time: "לנסיעה לכיוון <destination> הקש אחת" ...
   chooseDirection: (destinations) =>
     destinations.map((to, i) => `לנסיעה לכיוון ${to} הקש ${DIGIT_WORDS[i + 1]}`),
-  // Played before the time: "<timeConfirmPrefix> 14:05 לכיוון <destination> <confirmOptions>"
-  timeConfirmPrefix: ['שעת היציאה שהוקשה היא'],
   towards: (destination) => `לכיוון ${destination}`,
   // Followed by the list of active reasons: "<description> הקש" + the code digit by digit
   enterReason: ['נא הקש מספר סיבת התלונה ובסיום הקש סולמית'],
   reenterReason: ['הקש שוב מספר סיבת התלונה ובסיום הקש סולמית'],
   invalidReason: ['מספר הסיבה שהוקש אינו תקין', 'נא נסה שוב'],
   reasonOption: (description) => `${description} הקש`,
-  // Played before the description: "<reasonConfirmPrefix> <description> <confirmOptions>"
-  reasonConfirmPrefix: ['סיבת התלונה שהוקשה היא'],
   // Late departure only: when the bus actually reached the caller's station
   enterArrival: [
     'נא הקש את שעת הגעת האוטובוס לתחנה',
@@ -70,8 +67,30 @@ export const ivrMessages = Object.freeze({
   reenterArrival: ['הקש שוב את שעת ההגעה', 'שעות ודקות בארבע ספרות ולאחריו הקש סולמית'],
   invalidArrival: ['השעה שהוקשה אינה תקינה', 'נא נסה שוב'],
   arrivalInFuture: ['השעה שהוקשה עדיין לא הגיעה', 'נא נסה שוב'],
-  // Played before the time: "<arrivalConfirmPrefix> 14:20 <confirmOptions>"
-  arrivalConfirmPrefix: ['שעת ההגעה שהוקשה היא'],
+  // Summary of everything keyed, played once before the menu (one read):
+  // "<summaryIntro> <label> <value> ... <summaryMenu>". Each label is followed by its value.
+  summaryIntro: ['להלן הפרטים שהקשת'],
+  summaryLabels: Object.freeze({
+    id: 'מספר תעודת זהות', // followed by the ID digit by digit
+    date: 'תאריך',
+    station: 'תחנה',
+    line: 'קו',
+    time: 'שעת יציאה', // followed by the time and, when known, towards(<destination>)
+    reason: 'סיבת התלונה',
+    arrival: 'שעת הגעה', // late departure only
+  }),
+  // Menu after the summary. The arrival option (9) only for a late departure.
+  summaryMenu: (withArrival) => [
+    'לאישור ושליחת התלונה הקש אחת',
+    'להקשה מחודשת של כל הפרטים הקש שתיים',
+    'לשינוי מספר תעודת הזהות הקש שלוש',
+    'לשינוי התאריך הקש ארבע',
+    'לשינוי התחנה הקש חמש',
+    'לשינוי מספר הקו הקש שש',
+    'לשינוי שעת היציאה הקש שבע',
+    'לשינוי סיבת התלונה הקש שמונה',
+    ...(withArrival ? ['לשינוי שעת ההגעה הקש תשע'] : []),
+  ],
   detailsReceived: ['תודה', 'הפרטים התקבלו'],
   // The complaint could not be stored (database error)
   saveFailed: ['אירעה שגיאה ולא הצלחנו לשמור את התלונה', 'נא נסה שוב מאוחר יותר'],

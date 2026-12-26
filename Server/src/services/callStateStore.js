@@ -1,8 +1,8 @@
 // In-memory per-call state, keyed by ApiCallId:
-//   { stage, failedAttempts, pendingId, keyedId, expiresAt }
+//   { stage, failedAttempts, expiresAt, ... } (fields: see services/ivr.service.js)
 // NOTE: works only with a single server instance. With several instances
 // (or serverless), move this to shared storage such as Redis or a Supabase table.
-// pendingId is personal data: it lives only until the call ends or the TTL expires.
+// The keyed values (draft, summarized) are personal data: they live only until the call ends or the TTL expires.
 
 const TTL_MS = 10 * 60 * 1000; // forget a call 10 minutes after its last request
 const CLEANUP_INTERVAL_MS = 60 * 1000;

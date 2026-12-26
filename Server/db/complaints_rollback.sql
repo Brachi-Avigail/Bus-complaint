@@ -2,6 +2,9 @@
 -- Run: npm run db:complaints:rollback -- --yes
 -- Not undone: users_phone_check stays '^0[0-9]{8,9}$' (users created with a 9-digit phone
 -- would fail the old 10-digit rule), and the users created by the IVR are kept.
+-- Both versions of the RPC: with p_source (current) and without it (before complaints.source)
+DROP FUNCTION IF EXISTS public.ivr_submit_complaint(text, text, text, timestamptz, date, text, integer, text,
+  integer, text, integer, text, smallint, text, timestamp, text, integer, timestamp, timestamp, text);
 DROP FUNCTION IF EXISTS public.ivr_submit_complaint(text, text, text, timestamptz, date, text, integer, text,
   integer, text, integer, text, smallint, text, timestamp, text, integer, timestamp, timestamp);
 DROP TABLE IF EXISTS public.complaints;

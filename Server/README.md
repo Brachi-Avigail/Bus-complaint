@@ -177,117 +177,140 @@ Yemot (type=api) -> /api/ivr -> rate limit -> ivrAuth -> ivr.controller -> ivr.s
 | ---- | ---- |
 | `routes/ivr.routes.js` | Route, rate limit, auth, error handler that always returns a valid Yemot answer |
 | `controllers/ivr.controller.js` | Reads `Api*` params (GET query or POST form) and sends the text answer |
-| `services/ivr.service.js` | Call flow (state machine), logging, storing the complaint at the end |
+| `services/ivr.service.js` | Call flow (state machine), summary + menu, logging, storing the complaint (on key 1 or on hangup after the summary) |
 | `services/complaints.service.js` | `submitIvrComplaint`: user + complaint in one transaction (SQL `ivr_submit_complaint`) |
 | `services/idValidator.js` | Israeli ID validation (padding + check digit), `maskId` |
-| `services/callStateStore.js` | Failed attempts per `ApiCallId`, in memory, auto-cleanup after 10 minutes |
+| `services/callStateStore.js` | Call state per `ApiCallId` (stage, values keyed, last summary, failed attempts), in memory, auto-cleanup after 10 minutes |
 | `utils/yemotResponse.js` | Builds Yemot commands (`read`, message + hang up). All syntax in one file |
 | `middlewares/ivrAuth.js` | Shared secret token and/or IP allow list |
 | `config/ivrMessages.js` | All Hebrew prompts |
 
 ### Call flow
 
+The caller keys every value in a row. Each value is checked **at once** (an invalid value is said and
+asked again, as below), but there is no confirmation per value: one summary of everything comes at the
+end, followed by a menu.
+
 0. First request of a call: `ApiPhone` is normalized (`normalizeCallerPhone`, `services/users.service.js`:
    digits only, `972...` / `+972...` -> `0...`) and must be 0 + 8-9 digits. Hidden, empty or other numbers ->
    "a complaint cannot be filed from a hidden or unrecognized number", hang up. The phone and the dial time
    (`ApiTime`, Unix seconds, when valid and within a day of the server clock; otherwise the server clock) are
    kept in the call state.
-1. New call -> `read` with the welcome prompt ("... and press # to finish"), variable `ID`, at least 5 digits, no max (input ends with `#`), `*` blocked.
-2. Valid `ID` -> play the keyed ID back digit by digit, `read` variable `CONFIRM` (1 digit, only `1` or `2`).
-   - `CONFIRM=1` -> log the ID, then `read` variable `DATE`: the incident date as day + month (DDMM, 4 digits) and `#`.
-     The year is inferred (`services/dateValidator.js`): the date must be within the last 30 days, Israel time,
-     today included. Invalid date or format -> "invalid, try again"; older than 30 days (or a future DDMM,
-     which means last year) -> "up to 30 days back, try again".
-     A valid date is played back ("15 בנובמבר 2026"), `read` variable `DATE_CONFIRM` (only `1` or `2`).
-     `DATE_CONFIRM=2` -> key the date again. `DATE_CONFIRM=1` -> `read` variable `STATION`
-     ("key the station number and press #").
-     When `STATION` arrives: validate it (1-5 digits, not 0, same rules as `GET /api/stops/:code`),
-     look up the stop name with `getStopNameByCode` (`services/stops.service.js`), play
-     "the station you keyed is <name>", `read` variable `STATION_CONFIRM` (only `1` or `2`).
-     - Invalid number or unknown stop -> say so and `read` `STATION` again. DB error -> error message, hang up.
-     - `STATION_CONFIRM=1` -> `read` variable `LINE` ("key the line number and press #").
-       The line must be 1-3 digits, not 0 (leading zeros are dropped: `048` -> `48`), and must stop at the
-       confirmed station: `lineServesStop` (`services/lines.service.js`) checks
-       `gtfs_routes.route_short_name` -> `gtfs_patterns` -> `gtfs_pattern_stops` -> `gtfs_stops.stop_code`
-       (any operator, direction or alternative of the line counts).
-       Invalid number -> "invalid, try again"; line not at the station ->
-       "line <number> does not stop at <stop name>, try again". DB error -> error message, hang up.
-       A valid line is played back, `read` variable `LINE_CONFIRM` (only `1` or `2`).
-       - `LINE_CONFIRM=1` -> `read` variable `TIME`: the planned departure time of the bus from its
-         **origin** (first) stop, then `#`. `*` is allowed as a separator.
-         `services/departureTime.js` normalizes `1405`, `945`, `14*05` (also `14:05`, `14.05`) to `HH:MM`;
-         anything else, or hour > 23 / minute > 59 -> "invalid, try again".
-         Date + time are combined in Asia/Jerusalem; later than now -> "not yet, try again".
-         Then `findTripsByOriginDeparture` (`services/lines.service.js`, SQL `gtfs_trips_by_origin_departure`)
-         looks for a planned trip of the confirmed line that stops at the confirmed station and left its
-         origin within +/- 2 minutes (`TIME_TOLERANCE_MIN`) on the incident date, from the `hist_*` history
-         (service days already resolved per date; trips after midnight, GTFS >= 24:00, count under the
-         calendar date they actually ran).
-         - No trip -> "no trip for line X from <origin> towards <destination> at K, try again"
-           (origin / destination from `route_long_name`, left out when the line has several directions at the station).
-         - Date not in `hist_days` -> the schedule of the nearest stored date on the **same weekday**
-           (7, 14, ... days before or after, up to 5 weeks, `findSameWeekdayScheduleDate`; on a tie the
-           earlier date) is searched instead, and the trip times are moved back to the incident date.
-           The complaint keeps the incident date; the log records `scheduleDate`. Holidays are not
-           taken into account. No such date either -> "sorry, there is no information about the date you keyed", hang up (no complaint is stored).
-         - Trips of several directions match -> `read` variable `DIRECTION` ("towards <destination> press 1, ...").
-         - Otherwise play "the departure time you keyed is 14:05 towards <destination>", `read` `TIME_CONFIRM`.
-           `TIME_CONFIRM=1` -> keep `confirmedTime` + `confirmedTripKey` (hist `trip_key`; GTFS `trip_id`
-           changes daily) in the call state, then `read` variable `REASON`: "key the complaint reason
-           number and press #", followed by every active reason as "<description> press <code>"
-           (`getActiveReasons`, `services/reasons.service.js`: `complaint_reasons` where `is_active = true`,
-           ordered by `reason_id`, kept in memory for 60 seconds (`REASONS_CACHE_TTL_MS`), so a change in the table reaches
-           callers within a minute; the keyed code is checked against the list the caller just heard, kept in the call
-           state, without another read; the code is read digit by digit).
-           No active reason -> error message, hang up.
-           - Code not in that list (unknown or inactive) or not 1-4 digits -> "invalid, try again" + the list again.
-           - Valid code -> "the complaint reason you keyed is <description>", `read` `REASON_CONFIRM`.
-             `REASON_CONFIRM=1` -> keep `confirmedReason` in the call state. Reason 2 ("late departure",
-             `LATE_DEPARTURE_REASON_ID`) -> `read` variable `ARRIVAL` (below). Any other reason -> store the
-             complaint (below), "thank you, details received", hang up.
-             `REASON_CONFIRM=2` -> the reason prompt + list again.
-           - `ARRIVAL` (late departure only): when the bus actually reached the caller's station. Same formats
-             as the departure time. No schedule lookup during the call: only the format and "not in the future"
-             are checked; an arrival earlier than planned is accepted. The time is put on the date of the trip's
-             planned origin departure, or the next day when it is more than 12 hours earlier than that departure
-             (departure 23:50, arrival 00:20) (`arrivalDateTime`, `services/departureTime.js`).
-             Played back, `read` `ARRIVAL_CONFIRM`. `ARRIVAL_CONFIRM=1` -> keep `confirmedArrival` in the call
-             state, store the complaint with both arrival times, thank you, hang up. `ARRIVAL_CONFIRM=2` -> key
-             the arrival time again.
-           `TIME_CONFIRM=2` -> key the time again.
-       - `LINE_CONFIRM=2` -> key the line again.
-     - `STATION_CONFIRM=2` -> "key the station number again and press #", back to `STATION`.
-     Stop names are read with TTS: `.`, `-`, `"` and `'` are replaced by spaces (e.g. "ת. מרכזית" -> "ת מרכזית").
-   - `CONFIRM=2` -> "key the ID again and press #", back to the `ID` step.
-   The current stage is kept per call on the server, because Yemot resends every value collected
-   so far (an old `CONFIRM=2` arrives together with the newly keyed `ID`).
-3. Invalid `ID` -> "invalid, try again" and `read` again.
-   No limit by default. With `IVR_MAX_ATTEMPTS` > 0: after that many wrong attempts in the same call -> goodbye and hang up.
-4. `hangup=yes` (sent by Yemot when the caller hangs up) -> empty answer, attempt counter cleared.
-5. Any unexpected error -> Hebrew error message and hang up (never a raw 500). Only the error message is logged.
+1. `ID`: welcome prompt ("... and press # to finish"), at least 5 digits, no max (input ends with `#`), `*` blocked.
+   Invalid -> "invalid, try again" and `read` again. No limit by default. With `IVR_MAX_ATTEMPTS` > 0: after
+   that many wrong attempts in the same call -> goodbye and hang up. Valid -> logged (masked), then `DATE`.
+2. `DATE`: `1` = today, or the incident date as day + month (DDMM, 4 digits), then `#`.
+   The year is inferred (`services/dateValidator.js`): the date must be within the last 30 days, Israel time,
+   today included. Invalid date or format -> "invalid, try again"; older than 30 days (or a future DDMM,
+   which means last year) -> "up to 30 days back, try again". `1` (`TODAY_KEY`, `parseIncidentDateInput`)
+   is resolved to today's Israel date once, when it is keyed, and kept for the rest of the call (a call
+   that passes midnight keeps it); the log `date_received` has `source: 'today'` or `'ddmm'`.
+3. `STATION` ("key the station number and press #"): 1-5 digits, not 0, same rules as `GET /api/stops/:code`;
+   the stop name is looked up with `getStopNameByCode` (`services/stops.service.js`).
+   Invalid number or unknown stop -> say so and `read` `STATION` again. DB error -> error message, hang up.
+   Stop names are read with TTS: `.`, `-`, `"` and `'` are replaced by spaces (e.g. "ת. מרכזית" -> "ת מרכזית").
+4. `LINE`: 1-3 digits, not 0 (leading zeros are dropped: `048` -> `48`), and must stop at the station:
+   `getLineRoutesAtStop` (`services/lines.service.js`) checks `gtfs_routes.route_short_name` -> `gtfs_patterns`
+   -> `gtfs_pattern_stops` -> `gtfs_stops.stop_code` (any operator, direction or alternative of the line counts).
+   Invalid number -> "invalid, try again"; line not at the station -> "line <number> does not stop at
+   <stop name>, try again". DB error -> error message, hang up.
+5. `TIME`: the planned departure time of the bus from its **origin** (first) stop, then `#`. `*` is allowed as a
+   separator. `services/departureTime.js` normalizes `1405`, `945`, `14*05` (also `14:05`, `14.05`) to `HH:MM`;
+   anything else, or hour > 23 / minute > 59 -> "invalid, try again".
+   Date + time are combined in Asia/Jerusalem; later than now -> "not yet, try again".
+   Then `findTripsByOriginDeparture` (`services/lines.service.js`, SQL `gtfs_trips_by_origin_departure`)
+   looks for a planned trip of the line that stops at the station and left its origin within +/- 2 minutes
+   (`TIME_TOLERANCE_MIN`) on the incident date, from the `hist_*` history (service days already resolved per
+   date; trips after midnight, GTFS >= 24:00, count under the calendar date they actually ran).
+   - No trip -> "no trip for line X from <origin> towards <destination> at K, try again"
+     (origin / destination from `route_long_name`, left out when the line has several directions at the station).
+   - Date not in `hist_days` -> the schedule of the nearest stored date on the **same weekday**
+     (7, 14, ... days before or after, up to 5 weeks, `findSameWeekdayScheduleDate`; on a tie the
+     earlier date) is searched instead, and the trip times are moved back to the incident date.
+     The complaint keeps the incident date; the log records `scheduleDate`. Holidays are not
+     taken into account. No such date either -> "sorry, there is no information about the date you keyed",
+     hang up, nothing stored (after the summary, during a change: the same apology, then the date is asked again).
+   - Trips of several directions match -> `read` variable `DIRECTION` ("towards <destination> press 1, ...").
+     This is a choice, not a confirmation.
+   As soon as the trip is known, its stops start being read in the background (see "Storing the complaint").
+6. `REASON`: "key the complaint reason number and press #", followed by every active reason as
+   "<description> press <code>" (`getActiveReasons`, `services/reasons.service.js`: `complaint_reasons` where
+   `is_active = true`, ordered by `reason_id`, kept in memory for 60 seconds (`REASONS_CACHE_TTL_MS`); the keyed
+   code is checked against the list the caller just heard, kept in the call state; the code is read digit by digit).
+   No active reason -> error message, hang up. Code not in that list or not 1-4 digits -> "invalid, try again" + the list.
+7. `ARRIVAL` (reason 2, "late departure", `LATE_DEPARTURE_REASON_ID`, only): when the bus actually reached the
+   caller's station. Same formats as the departure time. Only the format and "not in the future" are checked; an
+   arrival earlier than planned is accepted. The time is put on the date of the trip's planned origin departure,
+   or the next day when it is more than 12 hours earlier than that departure (departure 23:50, arrival 00:20)
+   (`arrivalDateTime`, `services/departureTime.js`).
+8. **Summary + menu**, one message before one `read` (nothing can be chained after `read`):
+   "להלן הפרטים שהקשת", then the ID digit by digit, the date ("15 בנובמבר 2026"), the stop name, the line, the
+   departure time "towards <destination>" (when known), the reason and, for a late departure only, the arrival time.
+   Then the menu (variable `SUMMARY_<n>`, one key, `allowedDigits` = the keys played):
+
+   | Key | Action |
+   | --- | ------ |
+   | 1 | Store the complaint (below), "thank you, details received", hang up |
+   | 2 | Clear every value and start again from the ID |
+   | 3 | Change the ID |
+   | 4 | Change the date. The line does not depend on it; the time and direction are checked again |
+   | 5 | Change the station. The line is checked again, then the time and direction |
+   | 6 | Change the line. The time and direction are checked again |
+   | 7 | Change the time. The caller picks the direction again when several match |
+   | 8 | Change the reason. Late departure without an arrival -> the arrival is asked; another reason -> the arrival is dropped |
+   | 9 | Change the arrival time. Played and accepted only for a late departure |
+
+   "Checked again" means the kept value is tested against the new one without asking. If it is no longer valid,
+   the usual error is played and that value is asked again. After a change of date, station or line, the direction
+   chosen before is kept when it still runs at that time. The arrival time is put again on the date of the new
+   trip. When everything is complete and valid again, the summary is played again. A key that is not offered
+   (e.g. 9 without a late departure) plays the summary again.
+9. `hangup=yes` (sent by Yemot when the caller hangs up) -> empty answer. See "Storing without confirmation".
+10. Any unexpected error -> Hebrew error message and hang up (never a raw 500). Only the error message is logged.
+
+**Values resent by Yemot.** Yemot resends every value collected so far. The current stage is kept per call on the
+server, and a value is read only in the stage that asked for it. Every `read` uses "reuse existing value = no",
+and when a variable arrives twice (`ID=old&ID=new`) the last value is used. The menu gets a new variable name for
+every summary played (`SUMMARY_1`, `SUMMARY_2`, ...), so a key pressed at an earlier summary is never taken as
+the answer to the next one.
 
 ### Storing the complaint
 
-- When the trip is confirmed (`TIME_CONFIRM=1`), `getTripStopsForComplaint` (`services/lines.service.js`)
-  starts reading the trip's origin stop, last stop and planned time at the caller's stop from
-  `hist_stop_trips` (about 3 rows). It is **not awaited**: it runs while the caller hears the reasons, so the
-  end of the call does not wait for it. A circular line visits a stop twice: the first visit where passengers
-  may board counts. If that read failed, it is tried once more at the end.
-- At the end, one RPC, `ivr_submit_complaint` (`db/complaints.sql`), in one transaction: finds the user by
-  `tz` or creates it (`ישראל` `ישראלי`, the caller's phone; an existing user's phone is not changed), and
-  inserts the complaint (`status` `new`, `updated_at` NULL, `call_id` = `ApiCallId`). Reason 2 also stores
-  `planned_arrival_at` and `actual_arrival_at`; other reasons leave both NULL.
+- As soon as the trip is known (a valid time, or the direction picked), `getTripStopsForComplaint`
+  (`services/lines.service.js`) starts reading the trip's origin stop, last stop and planned time at the caller's
+  stop from `hist_stop_trips` (about 3 rows). It is **not awaited**: it runs while the caller keys the reason, so
+  the end of the call does not wait for it. A change that gives another trip or station starts a new read.
+  A circular line visits a stop twice: the first visit where passengers may board counts. If that read failed,
+  it is tried once more at the end.
+- One RPC, `ivr_submit_complaint` (`db/complaints.sql`), in one transaction: finds the user by `tz` or creates it
+  (`ישראל` `ישראלי`, the caller's phone; an existing user's phone is not changed), and inserts the complaint
+  (`status` `new`, `updated_at` NULL, `call_id` = `ApiCallId`, `source`). Reason 2 also stores
+  `planned_arrival_at` and `actual_arrival_at`; other reasons leave both NULL. `submitted_at` is the dial time.
 - Success -> "thank you, details received". Failure -> "an error occurred and the complaint could not be
   stored, try again later"; the log has the masked ID and the error code only.
 - The final answer is kept in the call state (no personal data) for 10 minutes: a request repeated by Yemot
   gets the same answer, and `call_id` is UNIQUE (`ON CONFLICT DO NOTHING`), so a call stores one complaint.
 
+### Storing without confirmation (hangup after the summary)
+
+- Hangup **before the first summary** -> nothing is stored.
+- Hangup **after the summary** without key 1 -> the last complete set played in the summary is stored, with
+  `complaints.source = 'hangup'` (key 1 stores `'confirmed'`). This is also the set stored when the caller hangs up
+  in the middle of a change or of keying everything again (key 2): the values being keyed are not used.
+  The same happens when the call ends otherwise after a summary (too many wrong IDs after key 2, no active reason).
+- The empty answer to Yemot does not wait: the complaint is stored in the background. A failure is logged
+  (`complaint_save_failed`, `source: "hangup"`, masked ID).
+- Stored once: the call state is set to "done" before storing, so a hangup after key 1 (even while storing) or a
+  hangup notice sent twice stores nothing more; `call_id` UNIQUE covers the rest.
+- `submitted_at` is the dial time, as for a confirmed complaint.
+
 Example answers:
 
 ```
 read=t-שלום וברוכים הבאים למערכת תלונות אוטובוסים.t-נא הקש מספר תעודת זהות ולסיום הקש סולמית=ID,no,,5,10,No,yes,no
-read=t-מספר תעודת הזהות שהוקש הינו.d-123456782.t-לאישור הקש אחת.t-לשינוי הקש שתיים=CONFIRM,no,1,1,7,No,yes,yes,,1.2
-id_list_message=t-תודה.t-מספר תעודת הזהות שלך התקבל&go_to_folder=hangup
+read=t-נא הקש את מספר הקו ולאחריו הקש סולמית=LINE,no,,1,10,No,yes,no
+read=t-להלן הפרטים שהקשת.t-מספר תעודת זהות.d-123456782.t-תאריך.t-15 בנובמבר 2026.t-תחנה.t-מחלף חמד.t-קו.t-960.t-שעת יציאה.t-14:05.t-לכיוון ת מרכזית תל אביב יפו.t-סיבת התלונה.t-האוטובוס לא הגיע.t-לאישור ושליחת התלונה הקש אחת.t-להקשה מחודשת של כל הפרטים הקש שתיים.t-לשינוי מספר תעודת הזהות הקש שלוש.t-לשינוי התאריך הקש ארבע.t-לשינוי התחנה הקש חמש.t-לשינוי מספר הקו הקש שש.t-לשינוי שעת היציאה הקש שבע.t-לשינוי סיבת התלונה הקש שמונה=SUMMARY_1,no,1,1,10,No,yes,yes,,1.2.3.4.5.6.7.8
+id_list_message=t-תודה.t-הפרטים התקבלו&go_to_folder=hangup
 ```
 
 `read` options in order: variable name, reuse existing value (`no` = always ask), max digits, min digits,
@@ -295,7 +318,8 @@ timeout seconds, playback type (`No` = no read-back), block `*`, block `0`, repl
 `d-<digits>` plays a number digit by digit.
 Source: the official "מודול API" docs, https://f2.freeivr.co.il/topic/56.
 
-The attempt counter lives in process memory. With more than one server instance, move it to shared
+The call state (stage, values keyed, last summary, attempt counter) lives in process memory. A server restart
+during a call loses it, and a hangup after that stores nothing. With more than one server instance, move it to shared
 storage (Redis or a Supabase table). See `services/callStateStore.js`.
 
 ### Environment variables
@@ -347,16 +371,19 @@ TOKEN=<IVR_SECRET value>
 # 1. call starts
 curl "http://localhost:3000/api/ivr?token=$TOKEN&ApiCallId=abc123&ApiPhone=0501234567&ApiDID=0771234567&ApiExtension=1&ApiTime=1763460000"
 
-# 2. valid ID -> asks to confirm (1) or change (2)
+# 2. valid ID -> asks for the date at once (no confirmation)
 curl "http://localhost:3000/api/ivr?token=$TOKEN&ApiCallId=abc123&ApiPhone=0501234567&ID=123456782"
 
-# 2b. confirm
-curl "http://localhost:3000/api/ivr?token=$TOKEN&ApiCallId=abc123&ApiPhone=0501234567&ID=123456782&CONFIRM=1"
+# 2b. date (1 = today) -> asks for the station; ... the summary comes after the last value
+curl "http://localhost:3000/api/ivr?token=$TOKEN&ApiCallId=abc123&ApiPhone=0501234567&ID=123456782&DATE=1"
+
+# 2c. at the first summary: 1 = store (variable SUMMARY_1; the next summary uses SUMMARY_2)
+#     curl ".../api/ivr?...&ID=...&DATE=...&STATION=...&LINE=...&TIME=...&REASON=...&SUMMARY_1=1"
 
 # 3. invalid ID (asks again; hangs up only when IVR_MAX_ATTEMPTS > 0 is reached)
 curl "http://localhost:3000/api/ivr?token=$TOKEN&ApiCallId=abc123&ApiPhone=0501234567&ID=123456789"
 
-# 4. caller hung up
+# 4. caller hung up (after a summary: the last summarized set is stored, source 'hangup')
 curl "http://localhost:3000/api/ivr?token=$TOKEN&ApiCallId=abc123&ApiPhone=0501234567&hangup=yes"
 
 # POST form (api_url_post=yes)
@@ -509,7 +536,7 @@ automatically; a night that failed can be filled by hand with `npm run gtfs:back
 The React dashboard is in `../client` (see `client/README.md`). Setup, once:
 
 ```bash
-npm run db:complaints   # adds complaints.caller_phone, the RPC stores it
+npm run db:complaints   # adds complaints.caller_phone and complaints.source, the RPC stores them
 npm run db:admin        # admins table + admin_search_complaints / admin_complaint_filter_options
 npm run create-admin    # first admin from ADMIN_USERNAME / ADMIN_PASSWORD in .env
 ```

@@ -1,4 +1,5 @@
-// Incident date keyed on the phone as DDMM (4 digits). Pure functions, no dependencies.
+// Incident date keyed on the phone as DDMM (4 digits), or TODAY_KEY for today.
+// Pure functions, no dependencies.
 // The year is inferred: the date must be within the last MAX_DAYS_BACK days,
 // so a DDMM later than today belongs to the previous year.
 
@@ -77,6 +78,22 @@ export const validateIncidentDate = (raw, now = new Date()) => {
   if (daysBack > MAX_DAYS_BACK) return { valid: false, reason: 'out_of_range' };
 
   return { valid: true, date: `${year}-${pad2(month)}-${pad2(day)}`, year, month, day };
+};
+
+// Key that means "the problem happened today" (instead of DDMM)
+export const TODAY_KEY = '1';
+
+/**
+ * Parses the date step input: TODAY_KEY = today in Israel time, otherwise DDMM
+ * (validateIncidentDate). Same result shape as validateIncidentDate.
+ */
+export const parseIncidentDateInput = (raw, now = new Date()) => {
+  const input = String(raw ?? '').trim();
+  if (input === TODAY_KEY) {
+    const { year, month, day } = todayInIsrael(now);
+    return { valid: true, date: `${year}-${pad2(month)}-${pad2(day)}`, year, month, day };
+  }
+  return validateIncidentDate(input, now);
 };
 
 // { year: 2026, month: 11, day: 15 } -> "15 בנובמבר 2026" (for TTS)

@@ -2,6 +2,8 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import {
   validateIncidentDate,
+  parseIncidentDateInput,
+  TODAY_KEY,
   formatHebrewDate,
   todayInIsrael,
 } from '../src/services/dateValidator.js';
@@ -56,6 +58,75 @@ test('"today" follows Israel time, not UTC', () => {
     month: 11,
     day: 24,
   });
+});
+
+const todayResult = (year, month, day) => ({
+  valid: true,
+  date: `${year}-${String(month).padStart(2, '0')}-${String(day).padStart(2, '0')}`,
+  year,
+  month,
+  day,
+});
+
+test('TODAY_KEY is "1"', () => {
+  assert.equal(TODAY_KEY, '1');
+});
+
+test('"1" is today (Israel time), same shape as validateIncidentDate', () => {
+  assert.deepEqual(parseIncidentDateInput('1', NOW), todayResult(2026, 11, 23));
+  assert.deepEqual(parseIncidentDateInput('1', NOW), validateIncidentDate('2311', NOW));
+  // End of month
+  assert.deepEqual(
+    parseIncidentDateInput('1', new Date('2026-10-31T09:00:00Z')),
+    todayResult(2026, 10, 31)
+  );
+  // 1 January
+  assert.deepEqual(
+    parseIncidentDateInput('1', new Date('2027-01-01T08:00:00Z')),
+    todayResult(2027, 1, 1)
+  );
+});
+
+test('"1" near midnight UTC follows the Israel date', () => {
+  // 22:30 UTC on 23 Nov = 00:30 on 24 Nov in Israel (UTC+2)
+  assert.deepEqual(
+    parseIncidentDateInput('1', new Date('2026-11-23T22:30:00Z')),
+    todayResult(2026, 11, 24)
+  );
+  // 31 Dec 22:30 UTC = 1 Jan 00:30 in Israel: new year
+  assert.deepEqual(
+    parseIncidentDateInput('1', new Date('2026-12-31T22:30:00Z')),
+    todayResult(2027, 1, 1)
+  );
+  // 21:30 UTC on 23 Nov is still 23 Nov in Israel
+  assert.deepEqual(
+    parseIncidentDateInput('1', new Date('2026-11-23T21:30:00Z')),
+    todayResult(2026, 11, 23)
+  );
+});
+
+test('"1" with spaces is today', () => {
+  assert.deepEqual(parseIncidentDateInput(' 1 ', NOW), todayResult(2026, 11, 23));
+});
+
+test('other short inputs are bad format', () => {
+  for (const value of ['0', '2', '9', '11', '111', '', undefined]) {
+    assert.deepEqual(
+      parseIncidentDateInput(value, NOW),
+      { valid: false, reason: 'bad_format' },
+      String(value)
+    );
+  }
+});
+
+test('4 digits behave as validateIncidentDate', () => {
+  for (const value of ['2311', '2410', '2310', '2411', '3111', '0013', '12345']) {
+    assert.deepEqual(
+      parseIncidentDateInput(value, NOW),
+      validateIncidentDate(value, NOW),
+      value
+    );
+  }
 });
 
 test('formatHebrewDate', () => {

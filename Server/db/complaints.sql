@@ -96,6 +96,17 @@ CREATE INDEX IF NOT EXISTS complaints_user_submitted_idx ON public.complaints (u
 CREATE INDEX IF NOT EXISTS complaints_reason_idx         ON public.complaints (reason_id);
 CREATE INDEX IF NOT EXISTS complaints_incident_line_idx  ON public.complaints (incident_date, line_number);
 
+-- One complaint per user, trip, waiting stop and reason. The caller's phone, call_id, source,
+-- status, arrival times and names do not matter. All 8 columns are NOT NULL.
+-- Fails (and the whole file changes nothing) if duplicates are already stored. Check first:
+--   SELECT user_id, incident_date, line_number, planned_departure_at, origin_stop_code,
+--          destination_stop_code, waiting_stop_code, reason_id, count(*),
+--          array_agg(complaint_id ORDER BY submitted_at, complaint_id) AS complaint_ids
+--   FROM public.complaints GROUP BY 1, 2, 3, 4, 5, 6, 7, 8 HAVING count(*) > 1;
+CREATE UNIQUE INDEX IF NOT EXISTS complaints_no_duplicates_idx ON public.complaints
+  (user_id, incident_date, line_number, planned_departure_at,
+   origin_stop_code, destination_stop_code, waiting_stop_code, reason_id);
+
 -- updated_at follows every UPDATE
 CREATE OR REPLACE FUNCTION public.complaints_set_updated_at()
 RETURNS trigger
@@ -112,17 +123,24 @@ CREATE OR REPLACE TRIGGER complaints_set_updated_at
   FOR EACH ROW EXECUTE FUNCTION public.complaints_set_updated_at();
 
 -- Stores the complaint of one IVR call, in one transaction (a function call is atomic):
---   1. call_id already stored (Yemot resent the last request) -> returns it, created = false
+--   1. call_id already stored (Yemot resent the last request) -> returns it, created = false,
+--      duplicate = false
 --   2. user by tz; a new tz is created as 'ישראל' 'ישראלי' with the caller's phone
 --      (the phone of an existing user is not changed)
 --   3. inserts the complaint (status 'new', updated_at NULL, caller_phone = p_phone,
 --      source = p_source: 'confirmed' or 'hangup')
+--   4. the same complaint is already stored from another call (complaints_no_duplicates_idx)
+--      -> nothing is inserted; returns the stored one, created = false, duplicate = true
 -- Any failure (e.g. a check constraint) rolls back both the user and the complaint.
--- ON CONFLICT covers two requests of the same call / the same tz at the same moment.
+-- ON CONFLICT covers two requests of the same call / the same tz / the same complaint at the
+-- same moment (without a target it applies to both unique keys: call_id and the duplicates index).
 -- SECURITY INVOKER: runs with the caller's (service_role) rights on users and complaints.
 -- The version without p_source is dropped first (a new argument would add an overload).
+-- The current arguments are dropped too: CREATE OR REPLACE cannot add a result column (duplicate).
 DROP FUNCTION IF EXISTS public.ivr_submit_complaint(text, text, text, timestamptz, date, text, integer, text,
   integer, text, integer, text, smallint, text, timestamp, text, integer, timestamp, timestamp);
+DROP FUNCTION IF EXISTS public.ivr_submit_complaint(text, text, text, timestamptz, date, text, integer, text,
+  integer, text, integer, text, smallint, text, timestamp, text, integer, timestamp, timestamp, text);
 CREATE OR REPLACE FUNCTION public.ivr_submit_complaint(
   p_call_id                text,
   p_tz                     text,
@@ -145,7 +163,7 @@ CREATE OR REPLACE FUNCTION public.ivr_submit_complaint(
   p_actual_arrival_at      timestamp,
   p_source                 text DEFAULT 'confirmed'
 )
-RETURNS TABLE (complaint_id bigint, created boolean, user_created boolean)
+RETURNS TABLE (complaint_id bigint, created boolean, user_created boolean, duplicate boolean)
 LANGUAGE plpgsql
 SET search_path = public
 AS $$
@@ -156,7 +174,7 @@ DECLARE
 BEGIN
   SELECT c.complaint_id INTO v_complaint_id FROM complaints c WHERE c.call_id = p_call_id;
   IF v_complaint_id IS NOT NULL THEN
-    RETURN QUERY SELECT v_complaint_id, false, false;
+    RETURN QUERY SELECT v_complaint_id, false, false, false;
     RETURN;
   END IF;
 
@@ -182,18 +200,70 @@ BEGIN
     p_planned_departure_at, p_route_desc, p_hist_trip_key, p_planned_arrival_at, p_actual_arrival_at,
     p_call_id, p_phone, COALESCE(p_source, 'confirmed')
   )
-  ON CONFLICT (call_id) DO NOTHING
+  ON CONFLICT DO NOTHING
   RETURNING c.complaint_id INTO v_complaint_id;
 
   IF v_complaint_id IS NULL THEN
     -- A parallel request of the same call stored it first
     SELECT c.complaint_id INTO v_complaint_id FROM complaints c WHERE c.call_id = p_call_id;
-    RETURN QUERY SELECT v_complaint_id, false, user_created;
+    IF v_complaint_id IS NOT NULL THEN
+      RETURN QUERY SELECT v_complaint_id, false, user_created, false;
+      RETURN;
+    END IF;
+
+    -- The same complaint from another call
+    SELECT c.complaint_id INTO v_complaint_id
+    FROM complaints c
+    WHERE c.user_id = v_user_id
+      AND c.incident_date = p_incident_date
+      AND c.line_number = p_line_number
+      AND c.planned_departure_at = p_planned_departure_at
+      AND c.origin_stop_code = p_origin_stop_code
+      AND c.destination_stop_code = p_destination_stop_code
+      AND c.waiting_stop_code = p_waiting_stop_code
+      AND c.reason_id = p_reason_id;
+    IF v_complaint_id IS NULL THEN
+      -- The conflicting row was deleted meanwhile. No row values in the message.
+      RAISE EXCEPTION 'Complaint conflicts with a row that no longer exists';
+    END IF;
+    RETURN QUERY SELECT v_complaint_id, false, user_created, true;
     RETURN;
   END IF;
 
-  RETURN QUERY SELECT v_complaint_id, true, user_created;
+  RETURN QUERY SELECT v_complaint_id, true, user_created, false;
 END $$;
+
+-- Complaints the user already filed about one trip at one waiting stop: one row per reason
+-- (same key as complaints_no_duplicates_idx, without the reason). Read-only. The IVR calls it
+-- while the caller still hears the reasons, so a duplicate is known as soon as one is keyed.
+-- An unknown tz returns no rows. A complaint of the same call is left out (not a duplicate).
+CREATE OR REPLACE FUNCTION public.ivr_find_trip_complaints(
+  p_call_id                text,
+  p_tz                     text,
+  p_incident_date          date,
+  p_line_number            text,
+  p_planned_departure_at   timestamp,
+  p_origin_stop_code       integer,
+  p_destination_stop_code  integer,
+  p_waiting_stop_code      integer
+)
+RETURNS TABLE (reason_id smallint, complaint_id bigint)
+LANGUAGE sql
+STABLE
+SET search_path = public
+AS $$
+  SELECT c.reason_id, c.complaint_id
+  FROM complaints c
+  JOIN users u ON u.id = c.user_id
+  WHERE u.tz = p_tz
+    AND c.incident_date = p_incident_date
+    AND c.line_number = p_line_number
+    AND c.planned_departure_at = p_planned_departure_at
+    AND c.origin_stop_code = p_origin_stop_code
+    AND c.destination_stop_code = p_destination_stop_code
+    AND c.waiting_stop_code = p_waiting_stop_code
+    AND c.call_id IS DISTINCT FROM p_call_id;
+$$;
 
 -- Access: RLS on, no policies. Only the server key (service_role) may read / write.
 ALTER TABLE public.complaint_reasons ENABLE ROW LEVEL SECURITY;
@@ -208,17 +278,21 @@ DO $$
 DECLARE
   submit_fn text := 'public.ivr_submit_complaint(text, text, text, timestamptz, date, text, integer, text, '
                     'integer, text, integer, text, smallint, text, timestamp, text, integer, timestamp, timestamp, text)';
+  find_fn   text := 'public.ivr_find_trip_complaints(text, text, date, text, timestamp, integer, integer, integer)';
 BEGIN
   EXECUTE format('REVOKE ALL ON FUNCTION %s FROM PUBLIC', submit_fn);
+  EXECUTE format('REVOKE ALL ON FUNCTION %s FROM PUBLIC', find_fn);
   IF EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'anon') THEN
     REVOKE ALL ON public.complaint_reasons, public.complaints FROM anon, authenticated;
     REVOKE ALL ON FUNCTION public.complaints_set_updated_at() FROM anon, authenticated;
     EXECUTE format('REVOKE ALL ON FUNCTION %s FROM anon, authenticated', submit_fn);
+    EXECUTE format('REVOKE ALL ON FUNCTION %s FROM anon, authenticated', find_fn);
   END IF;
   IF EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'service_role') THEN
     REVOKE ALL ON public.complaint_reasons, public.complaints FROM service_role;
     GRANT SELECT ON public.complaint_reasons TO service_role;
     GRANT SELECT, INSERT, UPDATE ON public.complaints TO service_role;
     EXECUTE format('GRANT EXECUTE ON FUNCTION %s TO service_role', submit_fn);
+    EXECUTE format('GRANT EXECUTE ON FUNCTION %s TO service_role', find_fn);
   END IF;
 END $$;

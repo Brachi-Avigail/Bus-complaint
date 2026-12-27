@@ -172,17 +172,52 @@ let fakeDb;
 let submitCalls;
 let submitError;
 let submitGate;
+// The columns of complaints_no_duplicates_idx besides user_id and reason_id
+const TRIP_KEY = [
+  'incident_date',
+  'line_number',
+  'planned_departure_at',
+  'origin_stop_code',
+  'destination_stop_code',
+  'waiting_stop_code',
+];
+const sameTrip = (c, params) => TRIP_KEY.every((col) => c[col] === params[`p_${col}`]);
+
+// Fake ivr_find_trip_complaints (the early duplicate check). findError: the RPC fails.
+// findGate: a promise that holds the answer back.
+let findCalls;
+let findError;
+let findGate;
+const fakeFind = (params) => {
+  findCalls.push(params);
+  if (findError) return { data: null, error: findError };
+  const user = fakeDb.users.find((u) => u.tz === params.p_tz);
+  const rows = fakeDb.complaints.filter(
+    (c) => user && c.user_id === user.id && sameTrip(c, params) && c.call_id !== params.p_call_id
+  );
+  return { data: rows.map(({ reason_id, complaint_id }) => ({ reason_id, complaint_id })), error: null };
+};
+
 const fakeSubmit = (params) => {
   submitCalls.push(params);
   if (submitError) return { data: null, error: submitError };
   const stored = fakeDb.complaints.find((c) => c.call_id === params.p_call_id);
-  if (stored) return { data: [{ complaint_id: stored.complaint_id, created: false, user_created: false }], error: null };
+  if (stored) return { data: [{ complaint_id: stored.complaint_id, created: false, user_created: false, duplicate: false }], error: null };
 
   let user = fakeDb.users.find((u) => u.tz === params.p_tz);
   const userCreated = !user;
   if (!user) {
     user = { id: fakeDb.users.length + 1, tz: params.p_tz, phone: params.p_phone, first_name: 'ישראל', last_name: 'ישראלי' };
     fakeDb.users.push(user);
+  }
+  const duplicate = fakeDb.complaints.find(
+    (c) => c.user_id === user.id && c.reason_id === params.p_reason_id && sameTrip(c, params)
+  );
+  if (duplicate) {
+    return {
+      data: [{ complaint_id: duplicate.complaint_id, created: false, user_created: userCreated, duplicate: true }],
+      error: null,
+    };
   }
   const { p_tz, p_phone, ...fields } = params;
   const complaint = {
@@ -193,7 +228,7 @@ const fakeSubmit = (params) => {
     updated_at: null,
   };
   fakeDb.complaints.push(complaint);
-  return { data: [{ complaint_id: complaint.complaint_id, created: true, user_created: userCreated }], error: null };
+  return { data: [{ complaint_id: complaint.complaint_id, created: true, user_created: userCreated, duplicate: false }], error: null };
 };
 
 const mockSchedule = (trips, covered) => {
@@ -201,6 +236,7 @@ const mockSchedule = (trips, covered) => {
   scheduleTrips = trips;
   mock.method(supabase, 'rpc', async (fn, params) => {
     if (fn === 'ivr_submit_complaint') return submitGate ? submitGate.then(() => fakeSubmit(params)) : fakeSubmit(params);
+    if (fn === 'ivr_find_trip_complaints') return findGate ? findGate.then(() => fakeFind(params)) : fakeFind(params);
     rpcCalls.push({ fn, ...params });
     const data = trips
       .map((t) => ({
@@ -249,6 +285,9 @@ beforeEach(() => {
   submitCalls = [];
   submitError = null;
   submitGate = null;
+  findCalls = [];
+  findError = null;
+  findGate = null;
   extraParams = {};
   mock.restoreAll();
   mock.method(console, 'log', (msg) => logs.push(String(msg)));
@@ -1721,4 +1760,225 @@ test('phone: a 9-digit landline can complain', async () => {
   extraParams = { ApiPhone: '021234567' };
   assert.equal((await completeWithReason1('p3')).text, DETAILS_RECEIVED);
   assert.equal(fakeDb.users[0].phone, '021234567');
+});
+
+// ---------------------------------------------------------------------------------------
+// Duplicate complaints (complaints_no_duplicates_idx): same user, trip, waiting stop and reason
+// ---------------------------------------------------------------------------------------
+
+const DUPLICATE_HANGUP =
+  'id_list_message=t-תלונה זו כבר הוגשה בעבר.t-תודה שפנית אלינו ולהתראות&go_to_folder=hangup';
+
+// Answer after the reason is keyed (the moment the early check decides)
+const keyReason = async (callId, reason = '1', options) => {
+  const params = { ...(await reachReasonStep(callId, options)), REASON: reason };
+  return { params, res: await call(params) };
+};
+
+const assertDuplicateLog = (expected) => {
+  const [line] = logs.filter((l) => l.includes('"complaint_duplicate"'));
+  const { ts, ...entry } = JSON.parse(line);
+  assert.deepEqual(entry, { source: 'ivr', event: 'complaint_duplicate', ...expected });
+  // Neither the ID (even masked) nor the phone
+  assert.ok(!/123456782|\*+782|0501234567/.test(line));
+};
+
+test('duplicate: the same complaint in another call is stopped once the reason is keyed', async () => {
+  assert.equal((await completeWithReason1('dup1')).text, DETAILS_RECEIVED);
+
+  const { params, res } = await keyReason('dup1b');
+  assert.equal(res.text, DUPLICATE_HANGUP);
+  assertDuplicateLog({ callId: 'dup1b', complaintId: 1, step: 'precheck' });
+  // Repeated by Yemot: same answer. The hangup notice stores nothing.
+  assert.equal((await call(params)).text, DUPLICATE_HANGUP);
+  assert.equal((await call({ ...params, hangup: 'yes' })).text, '');
+  await flush();
+  assert.equal(submitCalls.length, 1);
+  assert.equal(fakeDb.complaints.length, 1);
+  assert.equal(eventLogs('complaint_duplicate').length, 1);
+});
+
+test('duplicate: late departure is stopped before the arrival time is asked', async () => {
+  assert.equal((await call(await lateDepartureFinalParams('dup2'))).text, DETAILS_RECEIVED);
+  assert.equal((await keyReason('dup2b', '2')).res.text, DUPLICATE_HANGUP);
+  // Another reason for the same trip is not a duplicate
+  assert.equal((await completeWithReason1('dup2c')).text, DETAILS_RECEIVED);
+  assert.equal(fakeDb.complaints.length, 2);
+});
+
+test('duplicate: the early check runs in the background, the reasons prompt does not wait', async () => {
+  let release;
+  findGate = new Promise((resolve) => {
+    release = resolve;
+  });
+  const params = await reachReasonStep('dup3');
+  await flush();
+  assert.equal(findCalls.length, 0);
+  release();
+  assert.ok((await call({ ...params, REASON: '1' })).text.startsWith(SUMMARY_START));
+  assert.equal(findCalls.length, 1);
+  // The trip stops are not read a second time for the check
+  assert.equal(histQueries.length, 1);
+});
+
+test('duplicate: early check fails -> the call goes on, key 1 finds the duplicate', async () => {
+  assert.equal((await completeWithReason1('dup4')).text, DETAILS_RECEIVED);
+  findError = { code: 'PGRST202', message: 'function not found', details: '123456782' };
+  const { onComplaintCreated } = await import('../src/services/complaintEvents.js');
+  const published = [];
+  const unsubscribe = onComplaintCreated((row) => published.push(row));
+  try {
+    const params = await reachSummary('dup4b');
+    const failure = eventLog('duplicate_check_failed');
+    assert.equal(failure.code, 'PGRST202');
+    assert.ok(!JSON.stringify(failure).includes('123456782'));
+
+    const fromCalls = supabase.from.mock.callCount();
+    const confirm = { ...params, SUMMARY_1: '1' };
+    assert.equal((await call(confirm)).text, DUPLICATE_HANGUP);
+    assert.equal((await call(confirm)).text, DUPLICATE_HANGUP);
+    await flush();
+    // Publishing would read the complaint row while a dashboard is open
+    assert.equal(supabase.from.mock.callCount(), fromCalls);
+    assert.equal(published.length, 0);
+  } finally {
+    unsubscribe();
+  }
+  assertDuplicateLog({ callId: 'dup4b', complaintId: 1, step: 'save', source: 'confirmed' });
+  assert.equal(submitCalls.length, 2);
+  assert.equal(fakeDb.complaints.length, 1);
+  assert.equal(eventLogs('details_received').length, 1);
+});
+
+test('duplicate: early check too slow -> the summary after the time limit, key 1 finds it', async () => {
+  assert.equal((await completeWithReason1('dup5')).text, DETAILS_RECEIVED);
+  findGate = new Promise(() => {}); // never answers
+  const start = Date.now();
+  const params = await reachSummary('dup5b');
+  assert.ok(Date.now() - start < 4000);
+  assert.equal(eventLog('duplicate_check_failed').reason, 'timeout');
+  assert.equal((await call({ ...params, SUMMARY_1: '1' })).text, DUPLICATE_HANGUP);
+});
+
+test('duplicate: hangup during the early check -> nothing stored, the state is not brought back', async () => {
+  // Hold the check and hang up while the reason is being answered
+  let release;
+  findGate = new Promise((resolve) => {
+    release = resolve;
+  });
+  const held = await reachReasonStep('dup6b');
+  const answering = call({ ...held, REASON: '1' }).then((res) => res);
+  await flush();
+  assert.equal((await call({ ...held, hangup: 'yes' })).text, '');
+  release();
+  assert.equal((await answering).text, '');
+  const { getCall } = await import('../src/services/callStateStore.js');
+  assert.equal(getCall('dup6b'), undefined);
+  assert.equal(submitCalls.length, 0);
+});
+
+// One column of the key changed in the stored complaint: not a duplicate, early or when storing
+const OTHER_VALUES = {
+  user_id: 77,
+  incident_date: '2020-01-01',
+  line_number: '961',
+  planned_departure_at: `${YESTERDAY_ISO}T14:06:00`,
+  origin_stop_code: 101,
+  destination_stop_code: 201,
+  waiting_stop_code: 640,
+  reason_id: 3,
+};
+for (const [column, value] of Object.entries(OTHER_VALUES)) {
+  test(`duplicate: only ${column} differs -> not a duplicate`, async () => {
+    assert.equal((await completeWithReason1('dupf1-' + column)).text, DETAILS_RECEIVED);
+    assert.notEqual(fakeDb.complaints[0][column], value);
+    fakeDb.complaints[0][column] = value;
+    assert.equal((await completeWithReason1('dupf2-' + column)).text, DETAILS_RECEIVED);
+    assert.equal(findCalls.length, 2);
+    assert.equal(fakeDb.complaints.length, 2);
+    assert.equal(eventLog('complaint_duplicate'), undefined);
+  });
+}
+
+test('duplicate: columns outside the key do not matter (early check and storing)', async () => {
+  assert.equal((await completeWithReason1('dup7')).text, DETAILS_RECEIVED);
+  const original = { ...fakeDb.complaints[0] };
+  const others = {
+    submitted_at: '2020-01-01T00:00:00Z',
+    source: 'hangup',
+    status: 'rejected',
+    actual_arrival_at: `${YESTERDAY_ISO}T15:00:00`,
+    planned_arrival_at: `${YESTERDAY_ISO}T14:50:00`,
+    route_desc: 'x',
+    hist_trip_key: 999,
+    agency_name: 'אחר',
+    waiting_stop_name: 'אחר',
+    origin_stop_name: 'אחר',
+    destination_stop_name: 'אחר',
+  };
+  extraParams = { ApiPhone: '0529999999' }; // another phone, same ID
+  for (const [column, value] of [...Object.entries(others), ['status', 'resolved']]) {
+    fakeDb.complaints[0] = { ...original, [column]: value };
+    findError = null;
+    assert.equal((await keyReason(`dup7a-${column}-${value}`)).res.text, DUPLICATE_HANGUP, column);
+    findError = { message: 'down' };
+    assert.equal((await completeWithReason1(`dup7b-${column}-${value}`)).text, DUPLICATE_HANGUP, column);
+  }
+  assert.equal(fakeDb.complaints.length, 1);
+});
+
+test('duplicate: a change in the summary menu makes one -> hangup, nothing stored', async () => {
+  // Change of the reason (kept check result), and of the ID (checked again)
+  assert.equal((await completeWithReason1('dup8')).text, DETAILS_RECEIVED);
+
+  const byReason = { ...(await reachSummary('dup8b', { reason: '3' })), SUMMARY_1: '8' };
+  await call(byReason);
+  assert.equal(findCalls.length, 2);
+  const reasonAgain = { ...byReason, REASON: ['3', '1'] };
+  assert.equal((await call(reasonAgain)).text, DUPLICATE_HANGUP);
+  assert.equal(findCalls.length, 2);
+  await call({ ...reasonAgain, hangup: 'yes' });
+
+  fakeDb.users.push({ id: 2, tz: '039337423' });
+  fakeDb.complaints[0].user_id = 2;
+  const byId = { ...(await reachSummary('dup8c')), SUMMARY_1: '3' };
+  await call(byId);
+  const idAgain = { ...byId, ID: ['123456782', '39337423'] };
+  assert.equal((await call(idAgain)).text, DUPLICATE_HANGUP);
+  await call({ ...idAgain, hangup: 'yes' });
+
+  await flush();
+  // The summarized sets the caller replaced are not stored either
+  assert.equal(submitCalls.length, 1);
+  assert.equal(fakeDb.complaints.length, 1);
+});
+
+test('duplicate: hangup after the summary stores nothing and is logged', async () => {
+  assert.equal((await completeWithReason1('dup9')).text, DETAILS_RECEIVED);
+  findError = { message: 'down' };
+  const params = await reachSummary('dup9b');
+  assert.equal((await call({ ...params, hangup: 'yes' })).text, '');
+  await flush();
+  assert.equal(fakeDb.complaints.length, 1);
+  assertDuplicateLog({ callId: 'dup9b', complaintId: 1, step: 'save', source: 'hangup' });
+});
+
+test('duplicate: two calls confirm the same complaint -> one stored, the other is told', async () => {
+  const first = await reachSummary('dup10');
+  const second = await reachSummary('dup10b');
+  const answers = await Promise.all([
+    call({ ...first, SUMMARY_1: '1' }),
+    call({ ...second, SUMMARY_1: '1' }),
+  ]);
+  assert.deepEqual(answers.map((r) => r.text).sort(), [DETAILS_RECEIVED, DUPLICATE_HANGUP].sort());
+  assert.equal(fakeDb.complaints.length, 1);
+});
+
+test('duplicate: a call whose state was lost after storing is not a duplicate of itself', async () => {
+  assert.equal((await completeWithReason1('dup11')).text, DETAILS_RECEIVED);
+  const { clearCall } = await import('../src/services/callStateStore.js');
+  clearCall('dup11');
+  assert.equal((await completeWithReason1('dup11')).text, DETAILS_RECEIVED);
+  assert.equal(fakeDb.complaints.length, 1);
+  assert.equal(eventLog('complaint_duplicate'), undefined);
 });

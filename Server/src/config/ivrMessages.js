@@ -92,6 +92,8 @@ export const ivrMessages = Object.freeze({
     ...(withArrival ? ['לשינוי שעת ההגעה הקש תשע'] : []),
   ],
   detailsReceived: ['תודה', 'הפרטים התקבלו'],
+  // The same complaint is already stored (another call): played, then hang up
+  duplicateComplaint: ['תלונה זו כבר הוגשה בעבר', 'תודה שפנית אלינו ולהתראות'],
   // The complaint could not be stored (database error)
   saveFailed: ['אירעה שגיאה ולא הצלחנו לשמור את התלונה', 'נא נסה שוב מאוחר יותר'],
   // First request of a call from a hidden or unrecognized number: no complaint can be stored

@@ -178,7 +178,7 @@ Yemot (type=api) -> /api/ivr -> rate limit -> ivrAuth -> ivr.controller -> ivr.s
 | `routes/ivr.routes.js` | Route, rate limit, auth, error handler that always returns a valid Yemot answer |
 | `controllers/ivr.controller.js` | Reads `Api*` params (GET query or POST form) and sends the text answer |
 | `services/ivr.service.js` | Call flow (state machine), summary + menu, logging, storing the complaint (on key 1 or on hangup after the summary) |
-| `services/complaints.service.js` | `submitIvrComplaint`: user + complaint in one transaction (SQL `ivr_submit_complaint`) |
+| `services/complaints.service.js` | `submitIvrComplaint`: user + complaint in one transaction (SQL `ivr_submit_complaint`); `findTripComplaints`: early duplicate check (SQL `ivr_find_trip_complaints`) |
 | `services/idValidator.js` | Israeli ID validation (padding + check digit), `maskId` |
 | `services/callStateStore.js` | Call state per `ApiCallId` (stage, values keyed, last summary, failed attempts), in memory, auto-cleanup after 10 minutes |
 | `utils/yemotResponse.js` | Builds Yemot commands (`read`, message + hang up). All syntax in one file |
@@ -238,6 +238,7 @@ end, followed by a menu.
    `is_active = true`, ordered by `reason_id`, kept in memory for 60 seconds (`REASONS_CACHE_TTL_MS`); the keyed
    code is checked against the list the caller just heard, kept in the call state; the code is read digit by digit).
    No active reason -> error message, hang up. Code not in that list or not 1-4 digits -> "invalid, try again" + the list.
+   Valid code, but the same complaint is already stored -> "already filed", hang up (see "Duplicate complaints").
 7. `ARRIVAL` (reason 2, "late departure", `LATE_DEPARTURE_REASON_ID`, only): when the bus actually reached the
    caller's station. Same formats as the departure time. Only the format and "not in the future" are checked; an
    arrival earlier than planned is accepted. The time is put on the date of the trip's planned origin departure,
@@ -250,7 +251,7 @@ end, followed by a menu.
 
    | Key | Action |
    | --- | ------ |
-   | 1 | Store the complaint (below), "thank you, details received", hang up |
+   | 1 | Store the complaint (below), "thank you, details received" (or "already filed" for a duplicate), hang up |
    | 2 | Clear every value and start again from the ID |
    | 3 | Change the ID |
    | 4 | Change the date. The line does not depend on it; the time and direction are checked again |
@@ -291,6 +292,39 @@ the answer to the next one.
 - The final answer is kept in the call state (no personal data) for 10 minutes: a request repeated by Yemot
   gets the same answer, and `call_id` is UNIQUE (`ON CONFLICT DO NOTHING`), so a call stores one complaint.
 
+### Duplicate complaints
+
+Two complaints are duplicates when all of these stored columns are equal: `user_id` (the same ID),
+`incident_date`, `line_number`, `planned_departure_at`, `origin_stop_code`, `destination_stop_code`,
+`waiting_stop_code`, `reason_id`. Nothing else matters: phone, `call_id`, `source`, `status` (also `resolved`
+and `rejected`), arrival times, operator, names.
+
+- **Database:** the unique index `complaints_no_duplicates_idx` (`db/complaints.sql`).
+- **Early check:** once the trip is known, `ivr_find_trip_complaints` reads in the background which reasons this
+  user already filed for it. It is used as soon as the reason is known, before the arrival time or the summary, and
+  again after every change in the menu. Duplicate -> `duplicateComplaint` ("already filed"), hang up. Nothing is
+  stored, not even a set summarized before the change. The call waits for the check at most 1.5 seconds
+  (`DUPLICATE_CHECK_TIMEOUT_MS`); if it fails or is late, `duplicate_check_failed` is logged and the call goes on.
+- **When storing:** `ivr_submit_complaint` checks `call_id` first (same call -> the same complaint, not a duplicate).
+  For a duplicate from another call, also at the same moment, it inserts nothing and returns the stored complaint
+  with `duplicate = true`. After key 1 the caller hears `duplicateComplaint`; after a hangup it is only logged.
+  Open dashboards are not told.
+- **Log:** `complaint_duplicate` with `complaintId` of the stored complaint and `step` (`precheck` / `save`), without
+  the ID or the phone.
+
+**Migration.** Run `npm run db:complaints` **before** deploying the server. It fails and changes nothing when
+duplicates are already stored. Check first (read-only):
+
+```sql
+SELECT user_id, incident_date, line_number, planned_departure_at,
+       origin_stop_code, destination_stop_code, waiting_stop_code, reason_id,
+       count(*) AS copies,
+       array_agg(complaint_id ORDER BY submitted_at, complaint_id) AS complaint_ids  -- the first one is the oldest
+FROM public.complaints
+GROUP BY 1, 2, 3, 4, 5, 6, 7, 8
+HAVING count(*) > 1;
+```
+
 ### Storing without confirmation (hangup after the summary)
 
 - Hangup **before the first summary** -> nothing is stored.
@@ -300,6 +334,7 @@ the answer to the next one.
   The same happens when the call ends otherwise after a summary (too many wrong IDs after key 2, no active reason).
 - The empty answer to Yemot does not wait: the complaint is stored in the background. A failure is logged
   (`complaint_save_failed`, `source: "hangup"`, masked ID).
+- A duplicate of a stored complaint is not stored (see "Duplicate complaints").
 - Stored once: the call state is set to "done" before storing, so a hangup after key 1 (even while storing) or a
   hangup notice sent twice stores nothing more; `call_id` UNIQUE covers the rest.
 - `submitted_at` is the dial time, as for a confirmed complaint.
@@ -536,7 +571,7 @@ automatically; a night that failed can be filled by hand with `npm run gtfs:back
 The React dashboard is in `../client` (see `client/README.md`). Setup, once:
 
 ```bash
-npm run db:complaints   # adds complaints.caller_phone and complaints.source, the RPC stores them
+npm run db:complaints   # complaint tables, unique index against duplicates, IVR functions (see "Duplicate complaints")
 npm run db:admin        # admins table + admin_search_complaints / admin_complaint_filter_options
 npm run create-admin    # first admin from ADMIN_USERNAME / ADMIN_PASSWORD in .env
 ```

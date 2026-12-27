@@ -7,6 +7,8 @@ DROP FUNCTION IF EXISTS public.ivr_submit_complaint(text, text, text, timestampt
   integer, text, integer, text, smallint, text, timestamp, text, integer, timestamp, timestamp, text);
 DROP FUNCTION IF EXISTS public.ivr_submit_complaint(text, text, text, timestamptz, date, text, integer, text,
   integer, text, integer, text, smallint, text, timestamp, text, integer, timestamp, timestamp);
+DROP FUNCTION IF EXISTS public.ivr_find_trip_complaints(text, text, date, text, timestamp, integer, integer, integer);
+DROP INDEX IF EXISTS public.complaints_no_duplicates_idx;
 DROP TABLE IF EXISTS public.complaints;
 DROP TABLE IF EXISTS public.complaint_reasons;
 DROP FUNCTION IF EXISTS public.complaints_set_updated_at();

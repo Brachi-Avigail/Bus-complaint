@@ -12,7 +12,7 @@ import {
   findSameWeekdayScheduleDate,
   getTripStopsForComplaint,
 } from './lines.service.js';
-import { submitIvrComplaint } from './complaints.service.js';
+import { submitIvrComplaint, findTripComplaints } from './complaints.service.js';
 import { publishComplaintCreated } from './complaintEvents.js';
 import { normalizeCallerPhone } from './users.service.js';
 import { parseIncidentDateInput, formatHebrewDate, TODAY_KEY } from './dateValidator.js';
@@ -81,6 +81,10 @@ const MENU_ARRIVAL = '9';
 // ApiTime is accepted as the dial time only when it is this close to the server clock
 const MAX_API_TIME_SKEW_MS = 24 * 60 * 60 * 1000;
 
+// Longest silence the early duplicate check may add. After it the call goes on, and storing
+// the complaint checks again (unique index).
+const DUPLICATE_CHECK_TIMEOUT_MS = 1500;
+
 const log = (event, data) => {
   console.log(JSON.stringify({ ts: new Date().toISOString(), source: 'ivr', event, ...data }));
 };
@@ -93,6 +97,8 @@ const log = (event, data) => {
 //   stale         kept values to check again without asking, after a change of a value
 //                 they depend on: 'line', 'time', 'arrival'
 //   tripStops     { key, promise }: stops of draft.trip, read in the background
+//   tripComplaints { key, promise }: complaints the caller already filed about draft.trip,
+//                 read in the background (early duplicate check)
 //   reasonList    the reasons the caller last heard
 //   summarized    the last complete set played in the summary (+ its tripStops): stored
 //                 when the call ends without key 1
@@ -333,6 +339,59 @@ const tripStopsFor = async (callId, prefetched, trip, stopCode) => {
   return readTripStops(trip, stopCode);
 };
 
+// Complaints the caller already filed about the trip (every reason), for the early duplicate
+// check. Started when the trip is known and NOT awaited there: it runs while the caller hears
+// the reasons. Uses the trip stops already being read. Started again when a value of the key changes.
+const tripComplaintsKey = (d) =>
+  [d.id, d.date.date, d.line, d.trip.origin_departure_at, tripStopsKey(d.trip, d.station.code)].join('|');
+
+const readTripComplaints = async (callId, d, tripStops) => {
+  const stops = await tripStops.promise;
+  if (!stops.ok) throw stops.error;
+  return findTripComplaints({
+    callId,
+    tz: d.id,
+    incidentDate: d.date.date,
+    lineNumber: d.line,
+    plannedDepartureAt: d.trip.origin_departure_at,
+    originStop: stops.value.origin,
+    destinationStop: stops.value.destination,
+    waitingStop: d.station,
+  });
+};
+
+const prefetchTripComplaints = (callId, state) => {
+  const d = draftOf(state);
+  const key = tripComplaintsKey(d);
+  if (state.tripComplaints?.key === key) return;
+  const promise = settle(readTripComplaints(callId, d, state.tripStops));
+  callState.updateCall(callId, { tripComplaints: { key, promise } });
+};
+
+// Id of the stored complaint that the complete key (trip + reason) repeats, or null.
+// Never rejects: when the check fails or takes too long the call goes on.
+const findDuplicate = async (callId, state) => {
+  let timer;
+  const timeout = new Promise((resolve) => {
+    timer = setTimeout(
+      () => resolve({ ok: false, error: new Error('timeout') }),
+      DUPLICATE_CHECK_TIMEOUT_MS
+    );
+  });
+  const result = await Promise.race([state.tripComplaints.promise, timeout]);
+  clearTimeout(timer);
+  if (!result.ok) {
+    log('duplicate_check_failed', {
+      callId,
+      reason: result.error?.message,
+      code: result.error?.details?.code,
+    });
+    return null;
+  }
+  const { reason } = draftOf(state);
+  return result.value.find((c) => c.reasonId === reason?.code)?.complaintId ?? null;
+};
+
 // Everything saveComplaint needs, copied out of the call state (the state is replaced
 // before the complaint is stored)
 const recordOf = (state) => ({
@@ -344,7 +403,8 @@ const recordOf = (state) => ({
 
 // Stores user + complaint, logs the outcome, returns the final answer. Never rejects and
 // does not touch the call state.
-// Success -> "details received"; failure -> "could not store", masked ID in the log.
+// Success -> "details received"; the same complaint already stored by another call -> "already
+// filed" (nothing stored, dashboards not told); failure -> "could not store", masked ID in the log.
 const saveComplaint = async (call, record, source) => {
   let loggedId;
   try {
@@ -393,6 +453,16 @@ const saveComplaint = async (call, record, source) => {
       plannedArrivalAt: isLate ? stops.plannedAtStop : null,
       source,
     });
+    if (saved.duplicate) {
+      // No ID or phone in this log, not even masked
+      log('complaint_duplicate', {
+        callId: call.callId,
+        complaintId: saved.complaintId,
+        step: 'save',
+        source,
+      });
+      return messageAndHangup(ivrMessages.duplicateComplaint);
+    }
     log('details_received', {
       ...details,
       complaintId: saved.complaintId,
@@ -438,6 +508,17 @@ const storeSummarizedInBackground = (call, state, finalResponse) => {
   callState.updateCall(call.callId, { stage: STAGE_DONE, finalResponse });
   log('storing_unconfirmed', { callId: call.callId });
   saveComplaint(call, record, SOURCE_HANGUP); // never rejects; a failure is logged
+};
+
+// The early check found the same complaint: say so and hang up. Nothing is stored, not even an
+// earlier summarized set (the caller replaced it). Stage "done": a repeated request gets the
+// same answer, and a hangup notice stores nothing.
+const endAsDuplicate = (call, complaintId) => {
+  const finalResponse = messageAndHangup(ivrMessages.duplicateComplaint);
+  callState.clearCall(call.callId);
+  callState.updateCall(call.callId, { stage: STAGE_DONE, finalResponse });
+  log('complaint_duplicate', { callId: call.callId, complaintId, step: 'precheck' });
+  return finalResponse;
 };
 
 // Ends the call with a message. If a summary was already played, its set is stored.
@@ -617,6 +698,7 @@ const showSummary = (call, state) => {
 /**
  * Next step after a valid value: the first missing value is asked for; values marked stale
  * (after a change) are checked again without asking, and asked only when no longer valid.
+ * Once the trip and the reason are known, a complaint already stored ends the call.
  * When everything is complete and valid, the summary is played.
  */
 const advance = async (call, state) => {
@@ -645,7 +727,17 @@ const advance = async (call, state) => {
     d = draftOf(state);
   }
 
+  prefetchTripComplaints(callId, state);
   if (!d.reason) return promptForReason(call, state);
+
+  // Before the arrival time and the summary: the caller does not key more for nothing
+  const duplicateId = await findDuplicate(callId, state);
+  const current = callState.getCall(callId);
+  // The call ended (hangup) during the check: do not bring its state back
+  if (current !== state) return current?.finalResponse ?? emptyResponse();
+  // The same request, repeated during the check, already played the summary
+  if (state.stage === STAGE_SUMMARY) return askSummary(draftOf(state), state.summaryCount);
+  if (duplicateId !== null) return endAsDuplicate(call, duplicateId);
 
   if (isLateDeparture(d.reason)) {
     if (!d.arrival) return toStage(callId, STAGE_ARRIVAL, askForArrival());
@@ -938,8 +1030,9 @@ const handleSummary = (call, state) => {
  *                           -> check the value at once (invalid -> say so, ask again);
  *                              valid -> the next missing value, no confirmation per value.
  *                              A valid time starts reading the trip's stops (not awaited).
+ *   trip and reason known   -> same complaint already stored: say so, hang up, store nothing
  *   all values complete     -> summary of everything + menu (stage summary)
- *   summary 1               -> store user + complaint, thank you, hang up
+ *   summary 1               -> store user + complaint, thank you (or "already filed"), hang up
  *   summary 2               -> clear every value, ask for the ID again
  *   summary 3-9             -> ask for that value again; the values depending on it are checked
  *                              again (asked only when no longer valid), then the summary again

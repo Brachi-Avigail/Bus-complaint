@@ -1019,6 +1019,25 @@ test('station database error: error message + hangup', async () => {
   assert.equal(res.text, ERROR_HANGUP);
 });
 
+test('unexpected error: logged with the stage, name and stack, never the ID or the phone', async () => {
+  const errors = [];
+  mock.method(console, 'error', (...args) => errors.push(args.join(' ')));
+  mockStops(STOPS, { message: 'connection lost' });
+  const params = await reachStationStep('s6e');
+  assert.equal((await call({ ...params, STATION: '638' })).text, ERROR_HANGUP);
+
+  assert.equal(errors.length, 1);
+  assert.ok(errors[0].startsWith('[ivr] error: '));
+  const entry = JSON.parse(errors[0].slice('[ivr] error: '.length));
+  assert.equal(entry.callId, 's6e');
+  assert.equal(entry.stage, 'station');
+  assert.equal(entry.name, 'AppError');
+  assert.equal(entry.message, 'connection lost');
+  assert.ok(entry.stack.length > 0 && entry.stack.every((l) => l.startsWith('at ')));
+  assert.ok(!errors[0].includes('123456782'));
+  assert.ok(!errors[0].includes('0501234567'));
+});
+
 test('station missing: asks for the station again', async () => {
   const params = await reachStationStep('s7');
   assert.equal((await call(params)).text, STATION_READ);
@@ -1537,6 +1556,29 @@ const completeWithReason1 = async (callId, options) => {
   const params = await reachSummary(callId, options);
   return call({ ...params, SUMMARY_1: '1' });
 };
+
+// Bug found on 2026-12-27: the code sent p_source before db/complaints.sql was applied in
+// Supabase. PostgREST then finds no ivr_submit_complaint with those arguments (PGRST202).
+// The caller must hear "could not store" (saveFailed), not the general error, and the log
+// must name the cause.
+test('complaint: database without the source migration (PGRST202) -> saveFailed, cause logged', async () => {
+  submitError = {
+    code: 'PGRST202',
+    message:
+      'Could not find the function public.ivr_submit_complaint(p_actual_arrival_at, ..., p_source, ...) in the schema cache',
+  };
+  const res = await completeWithReason1('k0');
+  assert.equal(res.status, 200);
+  assert.equal(res.text, SAVE_FAILED);
+  assert.notEqual(res.text, ERROR_HANGUP);
+  assert.equal(submitCalls[0].p_source, 'confirmed');
+
+  const failure = eventLog('complaint_save_failed');
+  assert.equal(failure.code, 'PGRST202');
+  assert.match(failure.reason, /p_source/);
+  assert.equal(failure.id, '******782');
+  assert.equal(eventLog('details_received'), undefined);
+});
 
 // Runs a call with reason 2 and arrival 14:20 to the summary; returns the params that confirm
 const lateDepartureFinalParams = async (callId, options) => ({

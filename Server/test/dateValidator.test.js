@@ -2,6 +2,7 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import {
   validateIncidentDate,
+  validateIsoIncidentDate,
   parseIncidentDateInput,
   TODAY_KEY,
   formatHebrewDate,
@@ -132,4 +133,21 @@ test('4 digits behave as validateIncidentDate', () => {
 test('formatHebrewDate', () => {
   assert.equal(formatHebrewDate({ year: 2026, month: 11, day: 15 }), '15 בנובמבר 2026');
   assert.equal(formatHebrewDate({ year: 2027, month: 1, day: 3 }), '3 בינואר 2027');
+});
+
+test('full date (web form): within the last 30 days, Israel time', () => {
+  assert.deepEqual(validateIsoIncidentDate('2026-11-23', NOW), todayResult(2026, 11, 23));
+  assert.deepEqual(validateIsoIncidentDate('2026-10-24', NOW), todayResult(2026, 10, 24));
+  for (const value of ['2026-10-23', '2026-11-24', '2025-11-23', '2027-11-23']) {
+    assert.deepEqual(validateIsoIncidentDate(value, NOW), { valid: false, reason: 'out_of_range' }, value);
+  }
+});
+
+test('full date (web form): bad format and dates that do not exist', () => {
+  for (const value of ['2311', '23/11/2026', '2026-11-3', '', undefined]) {
+    assert.deepEqual(validateIsoIncidentDate(value, NOW), { valid: false, reason: 'bad_format' }, String(value));
+  }
+  for (const value of ['2026-11-31', '2026-02-29', '2026-13-01', '2026-00-10', '2026-11-00']) {
+    assert.deepEqual(validateIsoIncidentDate(value, NOW), { valid: false, reason: 'bad_date' }, value);
+  }
 });

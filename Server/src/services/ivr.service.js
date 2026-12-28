@@ -3,29 +3,23 @@ import { ivrMessages } from '../config/ivrMessages.js';
 import { readDigits, digits, messageAndHangup, emptyResponse } from '../utils/yemotResponse.js';
 import { validateIsraeliId, maskId, ID_MIN_LENGTH } from './idValidator.js';
 import * as callState from './callStateStore.js';
-import { getStopNameByCode } from './stops.service.js';
+import { routeEnds } from './lines.service.js';
 import {
-  getLineRoutesAtStop,
-  routeEnds,
-  findTripsByOriginDeparture,
-  isScheduleDateCovered,
-  findSameWeekdayScheduleDate,
-  getTripStopsForComplaint,
-} from './lines.service.js';
+  LATE_DEPARTURE_REASON_ID,
+  CHECK_ERRORS,
+  checkStop,
+  checkLineAtStop,
+  findTripCandidates,
+  checkArrival,
+  readTripStops,
+  buildComplaintRecord,
+} from './complaintChecks.service.js';
 import { submitIvrComplaint, findTripComplaints } from './complaints.service.js';
 import { publishComplaintCreated } from './complaintEvents.js';
 import { normalizeCallerPhone } from './users.service.js';
 import { parseIncidentDateInput, formatHebrewDate, TODAY_KEY } from './dateValidator.js';
-import {
-  parseDepartureTime,
-  departureWindow,
-  closestTripPerDirection,
-  arrivalDateTime,
-  shiftLocal,
-  daysBetween,
-} from './departureTime.js';
+import { parseDepartureTime } from './departureTime.js';
 import { getActiveReasons } from './reasons.service.js';
-import { stopCodeParamsSchema } from '../schemas/stop.schema.js';
 
 // Names of the Yemot variables the caller fills in
 export const ID_VAR = 'ID';
@@ -43,9 +37,7 @@ export const SUMMARY_VAR_PREFIX = 'SUMMARY_';
 export const SUMMARY_VAR_PATTERN = /^SUMMARY_\d+$/;
 const summaryVar = (count) => `${SUMMARY_VAR_PREFIX}${count}`;
 
-// complaint_reasons.reason_id of "late departure" ('יציאה מאוחרת'). Same code as the
-// complaints_arrival_times_by_reason constraint in db/complaints.sql.
-export const LATE_DEPARTURE_REASON_ID = 2;
+export { LATE_DEPARTURE_REASON_ID };
 
 // complaints.source (db/complaints.sql): confirmed with 1 in the summary, or stored when the
 // call ended after the summary without 1 (hangup, too many attempts)
@@ -308,18 +300,6 @@ const settle = (promise) =>
     (error) => ({ ok: false, error })
   );
 
-// Stops of the trip from the history. A trip taken from a substitute date (same weekday)
-// is read on that date; its planned time at the stop is moved back to the incident date.
-const readTripStops = async (trip, stopCode) => {
-  const stops = await getTripStopsForComplaint({
-    tripKey: trip.trip_key,
-    serviceDate: trip.service_date,
-    stopCode,
-  });
-  const shiftDays = trip.schedule_shift_days ?? 0;
-  return shiftDays ? { ...stops, plannedAtStop: shiftLocal(stops.plannedAtStop, shiftDays) } : stops;
-};
-
 const tripStopsKey = (trip, stopCode) => `${trip.trip_key}|${trip.service_date}|${stopCode}`;
 
 // Origin / destination / planned time at the caller's stop of the trip.
@@ -435,22 +415,19 @@ const saveComplaint = async (call, record, source) => {
 
     const stops = await tripStopsFor(call.callId, record.tripStops, trip, station.code);
     const saved = await submitIvrComplaint({
+      ...buildComplaintRecord({
+        tz,
+        date: d.date.date,
+        station,
+        line: d.line,
+        trip,
+        reasonId: reason.code,
+        arrivalAt: d.arrival?.at,
+        stops,
+      }),
       callId: call.callId,
-      tz,
       phone: record.callerPhone,
       submittedAt: record.submittedAt,
-      incidentDate: d.date.date,
-      lineNumber: d.line,
-      waitingStop: station,
-      reasonId: reason.code,
-      agencyName: trip.agency_name,
-      plannedDepartureAt: trip.origin_departure_at,
-      routeDesc: trip.route_desc,
-      histTripKey: trip.trip_key,
-      actualArrivalAt: isLate ? d.arrival.at : null,
-      originStop: stops.origin,
-      destinationStop: stops.destination,
-      plannedArrivalAt: isLate ? stops.plannedAtStop : null,
       source,
     });
     if (saved.duplicate) {
@@ -535,8 +512,8 @@ const endCall = (call, state, message) => {
 
 // The line must stop at the station. Returns { lineEnds } or { response } (say so, ask again).
 const checkLineAtStation = async (callId, line, station) => {
-  const routes = await getLineRoutesAtStop(line, station.code);
-  if (routes.length === 0) {
+  const result = await checkLineAtStop(line, station);
+  if (!result.ok) {
     log('line_not_at_station', { callId, line, station: station.code });
     return {
       response: askForLine([
@@ -545,10 +522,8 @@ const checkLineAtStation = async (callId, line, station) => {
       ]),
     };
   }
-  // Origin / destination of the line at this station, for the "no trip" message.
-  // null when its routes there do not share one pair (several directions).
-  const ends = [...new Set(routes.map((r) => JSON.stringify(routeEnds(r.longName))))];
-  return { lineEnds: ends.length === 1 ? JSON.parse(ends[0]) : null };
+  // For the "no trip" message
+  return { lineEnds: result.lineEnds };
 };
 
 // Keeps the trip in the draft and starts reading its stops (not awaited). A new trip means
@@ -577,9 +552,13 @@ const resolveTrip = async (call, state, time, preferDirection) => {
   const d = draftOf(state);
   const date = d.date.date;
 
-  const searchWindow = departureWindow(date, time);
-  if (searchWindow.inFuture) {
-    log('time_in_future', { callId, at: searchWindow.at });
+  const { line } = d;
+  const stationCode = d.station.code;
+
+  const found = await findTripCandidates({ date, station: d.station, line, time });
+
+  if (found.code === CHECK_ERRORS.TIME_IN_FUTURE) {
+    log('time_in_future', { callId, at: found.at });
     dropTime(callId, state);
     return toStage(
       callId,
@@ -588,68 +567,46 @@ const resolveTrip = async (call, state, time, preferDirection) => {
     );
   }
 
-  const { line } = d;
-  const stationCode = d.station.code;
-  const search = (shiftDays = 0) =>
-    findTripsByOriginDeparture({
-      stopCode: stationCode,
-      line,
-      from: shiftLocal(searchWindow.from, -shiftDays),
-      to: shiftLocal(searchWindow.to, -shiftDays),
-    });
-  let trips = await search();
-
-  if (trips.length === 0) {
-    // Date missing from the history: use the planned schedule of the nearest stored date
-    // on the same weekday. Trip times are moved back to the incident date.
-    const covered = await isScheduleDateCovered(date);
-    const scheduleDate = covered ? null : await findSameWeekdayScheduleDate(date);
-    if (scheduleDate) {
-      const shiftDays = daysBetween(scheduleDate, date);
-      trips = (await search(shiftDays)).map((t) => ({
-        ...t,
-        origin_departure_at: shiftLocal(t.origin_departure_at, shiftDays),
-        schedule_date: scheduleDate,
-        schedule_shift_days: shiftDays,
-      }));
-      log('schedule_substituted', { callId, date, scheduleDate, tripsFound: trips.length });
-    }
-
-    if (trips.length === 0) {
-      const checked = covered || Boolean(scheduleDate);
-      log(checked ? 'no_trip_at_time' : 'schedule_not_covered', {
-        callId,
-        line,
-        station: stationCode,
-        at: searchWindow.at,
-        ...(scheduleDate ? { scheduleDate } : {}),
-      });
-      if (!checked) {
-        // No history for that date and no same-weekday substitute: another time cannot help
-        if (state.summarized) {
-          // After the summary (a change): apologize and ask for another date. The time
-          // is kept and checked against the new date.
-          patchDraft(callId, state, { date: undefined, dateSource: undefined });
-          markStale(callId, state, ['time']);
-          return toStage(
-            callId,
-            STAGE_DATE,
-            askForDate([...ivrMessages.scheduleUnavailable, ...ivrMessages.reenterDate])
-          );
-        }
-        // Before the summary: apologize and hang up (no complaint is stored)
-        return endCall(call, state, ivrMessages.scheduleUnavailable);
-      }
-      dropTime(callId, state);
-      return toStage(
-        callId,
-        STAGE_TIME,
-        askForTime([...ivrMessages.noTripAtTime(line, d.lineEnds, time), ...ivrMessages.reenterTime])
-      );
-    }
+  // Date missing from the history: the schedule of another date (same weekday) was searched
+  const { scheduleDate } = found;
+  if (scheduleDate) {
+    log('schedule_substituted', { callId, date, scheduleDate, tripsFound: found.tripsFound ?? 0 });
   }
 
-  const candidates = closestTripPerDirection(trips, searchWindow.at);
+  if (!found.ok) {
+    const unavailable = found.code === CHECK_ERRORS.SCHEDULE_UNAVAILABLE;
+    log(unavailable ? 'schedule_not_covered' : 'no_trip_at_time', {
+      callId,
+      line,
+      station: stationCode,
+      at: found.at,
+      ...(scheduleDate ? { scheduleDate } : {}),
+    });
+    if (unavailable) {
+      // No history for that date and no same-weekday substitute: another time cannot help
+      if (state.summarized) {
+        // After the summary (a change): apologize and ask for another date. The time
+        // is kept and checked against the new date.
+        patchDraft(callId, state, { date: undefined, dateSource: undefined });
+        markStale(callId, state, ['time']);
+        return toStage(
+          callId,
+          STAGE_DATE,
+          askForDate([...ivrMessages.scheduleUnavailable, ...ivrMessages.reenterDate])
+        );
+      }
+      // Before the summary: apologize and hang up (no complaint is stored)
+      return endCall(call, state, ivrMessages.scheduleUnavailable);
+    }
+    dropTime(callId, state);
+    return toStage(
+      callId,
+      STAGE_TIME,
+      askForTime([...ivrMessages.noTripAtTime(line, d.lineEnds, time), ...ivrMessages.reenterTime])
+    );
+  }
+
+  const { candidates } = found;
   let chosen;
   if (candidates.length === 1) [chosen] = candidates;
   else if (preferDirection !== undefined) {
@@ -744,9 +701,9 @@ const advance = async (call, state) => {
     if (isStale(state, 'arrival')) {
       // Same keyed time, put on the date of the (new) trip's departure
       markFresh(callId, state, 'arrival');
-      const { at, inFuture } = arrivalDateTime(d.trip.origin_departure_at, d.arrival.time);
-      if (inFuture) {
-        log('arrival_in_future', { callId, at });
+      const result = checkArrival(d.trip, d.arrival.time);
+      if (!result.ok) {
+        log('arrival_in_future', { callId, at: result.at });
         patchDraft(callId, state, { arrival: undefined });
         return toStage(
           callId,
@@ -754,7 +711,7 @@ const advance = async (call, state) => {
           askForArrival([...ivrMessages.arrivalInFuture, ...ivrMessages.reenterArrival])
         );
       }
-      d = patchDraft(callId, state, { arrival: { time: d.arrival.time, at } });
+      d = patchDraft(callId, state, { arrival: result.arrival });
     }
   } else if (d.arrival) {
     // No longer a late departure: the arrival time is not kept
@@ -826,25 +783,20 @@ const handleDate = (call, state) => {
 const handleStation = async (call, state) => {
   if (!call.station) return askForStation();
 
-  // Same rules as GET /api/stops/:code (1-5 digits, not 0)
-  const parsed = stopCodeParamsSchema.safeParse({ code: call.station });
-  if (!parsed.success) {
+  // DB error -> thrown: error message + hang up
+  const result = await checkStop(call.station);
+  if (result.code === CHECK_ERRORS.STOP_INVALID) {
     log('invalid_station', { callId: call.callId, inputLength: call.station.length });
     return askForStation([...ivrMessages.invalidStation, ...ivrMessages.reenterStation]);
   }
-  const stopCode = parsed.data.code;
-
-  let stopName;
-  try {
-    stopName = await getStopNameByCode(stopCode);
-  } catch (err) {
-    if (err.statusCode !== 404) throw err; // DB error -> error message + hang up
-    log('station_not_found', { callId: call.callId, station: stopCode });
+  if (!result.ok) {
+    log('station_not_found', { callId: call.callId, station: result.stopCode });
     return askForStation([...ivrMessages.stationNotFound, ...ivrMessages.reenterStation]);
   }
 
-  patchDraft(call.callId, state, { station: { code: stopCode, name: stopName } });
-  log('station_received', { callId: call.callId, station: stopCode, stopName });
+  const { station } = result;
+  patchDraft(call.callId, state, { station });
+  log('station_received', { callId: call.callId, station: station.code, stopName: station.name });
   return advance(call, state);
 };
 
@@ -919,21 +871,20 @@ const handleReason = async (call, state) => {
 const handleArrival = (call, state) => {
   if (!call.arrival) return askForArrival();
 
-  const parsed = parseDepartureTime(call.arrival);
-  if (!parsed.valid) {
-    log('invalid_arrival', { callId: call.callId, reason: parsed.reason });
+  const result = checkArrival(draftOf(state).trip, call.arrival);
+  if (result.code === CHECK_ERRORS.ARRIVAL_INVALID) {
+    log('invalid_arrival', { callId: call.callId, reason: result.reason });
     return askForArrival([...ivrMessages.invalidArrival, ...ivrMessages.reenterArrival]);
   }
-
-  const { at, inFuture } = arrivalDateTime(draftOf(state).trip.origin_departure_at, parsed.time);
-  if (inFuture) {
-    log('arrival_in_future', { callId: call.callId, at });
+  if (!result.ok) {
+    log('arrival_in_future', { callId: call.callId, at: result.at });
     return askForArrival([...ivrMessages.arrivalInFuture, ...ivrMessages.reenterArrival]);
   }
 
-  patchDraft(call.callId, state, { arrival: { time: parsed.time, at } });
+  const { arrival } = result;
+  patchDraft(call.callId, state, { arrival });
   markFresh(call.callId, state, 'arrival');
-  log('arrival_received', { callId: call.callId, at });
+  log('arrival_received', { callId: call.callId, at: arrival.at });
   return advance(call, state);
 };
 

@@ -1,5 +1,5 @@
 import { useEffect, useRef } from 'react';
-import { COLUMNS } from '../utils/columns.js';
+import { DETAIL_COLUMNS } from '../utils/columns.js';
 import { EMPTY, formatTime } from '../utils/format.js';
 import { isLateDeparture } from '../utils/reasons.js';
 import { ReasonTag } from './ReasonTag.jsx';
@@ -58,8 +58,8 @@ export function ComplaintModal({ row, onClose }) {
           </button>
         </header>
         <dl className="modal-body">
-          {COLUMNS.map((c) => (
-            <div key={c.key} className={c.key.endsWith('Stop') ? 'wide' : undefined}>
+          {DETAIL_COLUMNS.map((c) => (
+            <div key={c.key} className={c.key.endsWith('Stop') || c.key.startsWith('contact') ? 'wide' : undefined}>
               <dt>{c.label}</dt>
               <dd>{c.key === 'reason' ? <ReasonTag reason={row.reason} /> : c.text(row)}</dd>
             </div>

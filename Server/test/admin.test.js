@@ -276,3 +276,15 @@ test('users: valid token + numeric id reaches the service (id is no longer a UUI
   assert.equal(res.status, 200);
   assert.deepEqual(adminQueries.at(-1), ['users', 'id', 41]);
 });
+
+test('channel filter: sent only when set, wrong value -> 400', async () => {
+  const auth = `Bearer ${await tokenFor()}`;
+  const get = (q) => request(app).get('/api/complaints').query(q).set('Authorization', auth);
+  assert.equal((await get({ channel: 'web', sortBy: 'channel' })).status, 200);
+  const params = () => rpcCalls.filter(([fn]) => fn === 'admin_search_complaints').at(-1)[1];
+  assert.equal(params().p_channel, 'web');
+  assert.equal(params().p_sort, 'channel');
+  await get({});
+  assert.ok(!('p_channel' in params()));
+  assert.equal((await get({ channel: 'fax' })).status, 400);
+});

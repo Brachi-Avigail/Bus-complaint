@@ -5,11 +5,13 @@ const API_BASE = (import.meta.env?.VITE_API_URL ?? '').replace(/\/+$/, '');
 export const apiUrl = (path) => `${API_BASE}${path}`;
 
 export class ApiError extends Error {
-  constructor(message, status, details) {
+  constructor(message, status, details, { code, retryAfter } = {}) {
     super(message);
     this.name = 'ApiError';
     this.status = status; // 0 = no answer (network)
     this.details = details;
+    this.code = code; // public routes only
+    this.retryAfter = retryAfter; // seconds to wait after a 429
   }
 }
 
@@ -60,7 +62,10 @@ export async function request(path, { method = 'GET', query, body, signal, authE
 
   if (!res.ok) {
     if (res.status === 401 && authEvent) unauthorizedListeners.forEach((l) => l());
-    throw new ApiError(json?.message || `HTTP ${res.status}`, res.status, json?.errors);
+    throw new ApiError(json?.message || `HTTP ${res.status}`, res.status, json?.errors, {
+      code: json?.code,
+      retryAfter: Number(res.headers.get('Retry-After')) || undefined,
+    });
   }
   return json?.data ?? null;
 }

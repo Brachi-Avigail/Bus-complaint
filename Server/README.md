@@ -566,6 +566,37 @@ automatically; a night that failed can be filled by hand with `npm run gtfs:back
 - If `gtfs.mot.gov.il` refuses the download (it may block servers abroad), the import uses
   today's copy from the archive above.
 
+## Public complaint form (`/complaint`, `/api/public`)
+
+One page for the public, built from `../client/complaint.html`. The rules are the IVR's
+(`services/complaintChecks.service.js`), and a complaint is stored in the same tables with `channel = 'web'`.
+The visitor is **not verified**: anyone can type any ID.
+
+Before the first deploy: `npm run db:complaints`, then `npm run db:admin`, then the server. The server version
+before the form works with the new database, so going back needs no SQL. Do not use `db:complaints:rollback`
+for that: it deletes all complaints.
+
+| Route | |
+| ----- | --- |
+| `GET /api/public/form` | reasons, captcha site key, whether receipts are sent, IVR phone number |
+| `GET /api/public/stops?q=` | up to 20 stops by number or part of the name |
+| `GET /api/public/stops/:code/lines` | stop name and the lines that stop there |
+| `GET /api/public/trips?date&stop&line&time` | the trip that left its origin at the time (2 minutes each way), one per direction |
+| `POST /api/public/complaints` | 201 `{ complaintId }`; 422 with every wrong field `errors: [{ field, code }]`; 409 `DUPLICATE`; 403 / 503 captcha |
+
+| Variable | Default | |
+| -------- | ------- | --- |
+| `PUBLIC_FORM_ENABLED` | `false` | `true` opens the form. Otherwise every route answers 503 `FORM_DISABLED` |
+| `TURNSTILE_SITE_KEY`, `TURNSTILE_SECRET_KEY` | - | Cloudflare Turnstile. Without them production rejects every complaint |
+| `PUBLIC_IVR_PHONE` | - | Shown when sending fails |
+| `MAIL_API_KEY`, `MAIL_FROM` | - | Receipt by email through Resend. Empty = none |
+| `PUBLIC_RATE_LIMIT`, `PUBLIC_SUBMIT_RATE_LIMIT` | `120`, `20` | Per IP: GET per minute, complaints per 15 minutes. `TRUST_PROXY` must be right |
+
+- **Contact details:** what was typed is kept in the complaint (`contact_*`, `caller_phone`). An existing user only
+  gets a missing email, and a name in place of the IVR's 'ישראל ישראלי'.
+- **Logs:** `source: "web"`, the error codes and field names. Never an ID, name, phone or email.
+- **Security policy:** only `/complaint` may load scripts and frames from `challenges.cloudflare.com` (`app.js`).
+
 ## Admin dashboard (`/api/auth`, `/api/complaints`)
 
 The React dashboard is in `../client` (see `client/README.md`). Setup, once:

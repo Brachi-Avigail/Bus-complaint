@@ -1,0 +1,35 @@
+swimlane TB
+  subgraph D["DB"]
+    d2[("gtfs_stops")]:::ex
+    d3[("gtfs_pattern_stops,<br/>gtfs_routes")]:::ex
+  end
+  subgraph S["שרת"]
+    s1["מחפש לפי שם או מספר"]:::nw
+    s2{{"התחנה קיימת?<br/>getStopNameByCode"}}:::ex
+    s3{{"יש קווים<br/>בתחנה?"}}:::nw
+  end
+  subgraph B["דפדפן"]
+    b1["GET /api/public/stops?q="]:::nw
+    b3["GET /api/public/<br/>stops/:code/lines"]:::nw
+  end
+  subgraph P["פונה"]
+    p1["שדה התחנה: מקליד<br/>שם או מספר"]:::nw
+    p2["בוחר תחנה מהרשימה"]:::nw
+    e1["התחנה לא נמצאה,<br/>חזרה לחיפוש"]:::er
+    p3["שדה הקו נפתח:<br/>בוחר מהרשימה"]:::nw
+    e2["לא נמצאו קווים,<br/>בחירת תחנה אחרת"]:::er
+    p4(["ממשיך לשעה,<br/>באותו עמוד"]):::nw
+  end
+  p1 --> b1
+  b1 --> s1
+  s1 --> d2
+  s1 --> p2
+  p2 --> b3
+  b3 --> s2
+  s2 --> d2
+  s2 -->|לא| e1
+  s2 -->|כן| s3
+  s3 --> d3
+  s3 -->|לא| e2
+  s3 -->|כן| p3
+  p3 --> p4

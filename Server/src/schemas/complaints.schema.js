@@ -36,6 +36,7 @@ export const SORT_KEYS = [
   'departureTime',
   'reason',
   'arrivalTime',
+  'channel',
 ];
 export const PAGE_SIZES = [10, 20, 50];
 
@@ -51,6 +52,7 @@ const filterShape = {
   submittedFrom: optional(isoDate),
   submittedTo: optional(isoDate),
   reasonId: optional(z.coerce.number().int().min(1).max(32767)),
+  channel: optional(z.enum(['ivr', 'web'])),
   sortBy: optional(z.enum(SORT_KEYS)).transform((v) => v ?? 'submittedAt'),
   sortDir: optional(z.enum(['asc', 'desc'])).transform((v) => v ?? 'desc'),
 };

@@ -1,4 +1,5 @@
 // Incident date keyed on the phone as DDMM (4 digits), or TODAY_KEY for today.
+// The web form sends a full date (YYYY-MM-DD) instead: validateIsoIncidentDate.
 // Pure functions, no dependencies.
 // The year is inferred: the date must be within the last MAX_DAYS_BACK days,
 // so a DDMM later than today belongs to the previous year.
@@ -78,6 +79,28 @@ export const validateIncidentDate = (raw, now = new Date()) => {
   if (daysBack > MAX_DAYS_BACK) return { valid: false, reason: 'out_of_range' };
 
   return { valid: true, date: `${year}-${pad2(month)}-${pad2(day)}`, year, month, day };
+};
+
+/**
+ * Validates a full date 'YYYY-MM-DD' (web form) relative to today (Israel time).
+ * Same result shape and reasons as validateIncidentDate; a future date is 'out_of_range'.
+ */
+export const validateIsoIncidentDate = (raw, now = new Date()) => {
+  const match = /^(\d{4})-(\d{2})-(\d{2})$/.exec(String(raw ?? '').trim());
+  if (!match) return { valid: false, reason: 'bad_format' };
+
+  const [year, month, day] = match.slice(1).map(Number);
+  // Reject dates that do not exist (e.g. 2026-02-29, month 13)
+  const dateUtc = new Date(Date.UTC(year, month - 1, day));
+  if (dateUtc.getUTCMonth() !== month - 1 || dateUtc.getUTCDate() !== day) {
+    return { valid: false, reason: 'bad_date' };
+  }
+
+  const today = todayInIsrael(now);
+  const daysBack = (Date.UTC(today.year, today.month - 1, today.day) - dateUtc.getTime()) / DAY_MS;
+  if (daysBack < 0 || daysBack > MAX_DAYS_BACK) return { valid: false, reason: 'out_of_range' };
+
+  return { valid: true, date: match[0], year, month, day };
 };
 
 // Key that means "the problem happened today" (instead of DDMM)

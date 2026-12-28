@@ -1,0 +1,28 @@
+swimlane TB
+  subgraph D["DB"]
+    d1[("complaint_reasons")]:::ex
+  end
+  subgraph S["שרת"]
+    s1["מגיש את הדף<br/>app.js: GET /complaint"]:::ch
+    s2["סיבות פעילות<br/>getActiveReasons"]:::ex
+  end
+  subgraph B["דפדפן"]
+    b1["טוען את complaint.html"]:::nw
+    b2["GET /api/public/reasons"]:::nw
+    b3["מציג את כל השדות<br/>בעמוד אחד"]:::nw
+    b4["מעדכן את הסיכום<br/>שבצד הטופס"]:::nw
+  end
+  subgraph P["פונה"]
+    p1(["נכנס לכתובת הטופס"]):::nw
+    p2["ממלא נסיעה, תקלה<br/>ופרטים אישיים,<br/>בכל סדר שרוצה"]:::nw
+    p3(["לוחץ על שליחה:<br/>תרשים 6"]):::nw
+  end
+  p1 --> s1
+  s1 --> b1
+  b1 --> b2
+  b2 --> s2
+  s2 --> d1
+  s2 --> b3
+  b3 --> p2
+  p2 --> b4
+  b4 --> p3

@@ -43,6 +43,20 @@ const envSchema = z.object({
   // Express "trust proxy" (needed behind ngrok / a load balancer for correct req.ip). e.g. 1, true
   TRUST_PROXY: z.preprocess(emptyToUndefined, z.string().optional()),
 
+  // Public complaint form (/complaint and /api/public). false = the form says it is closed
+  PUBLIC_FORM_ENABLED: z.preprocess(emptyToUndefined, booleanString),
+  // Cloudflare Turnstile keys. Without the secret, production rejects every web complaint
+  TURNSTILE_SITE_KEY: z.preprocess(emptyToUndefined, z.string().optional()),
+  TURNSTILE_SECRET_KEY: z.preprocess(emptyToUndefined, z.string().optional()),
+  // Phone number of the IVR, shown in the form as the other way to file a complaint
+  PUBLIC_IVR_PHONE: z.preprocess(emptyToUndefined, z.string().max(20).optional()),
+  // Email receipt (Resend). Both are needed, otherwise no email is sent
+  MAIL_API_KEY: z.preprocess(emptyToUndefined, z.string().optional()),
+  MAIL_FROM: z.preprocess(emptyToUndefined, z.string().optional()),
+  // Public GET requests per minute per IP, and complaints sent per 15 minutes per IP
+  PUBLIC_RATE_LIMIT: z.preprocess(emptyToUndefined, z.coerce.number().int().positive().default(120)),
+  PUBLIC_SUBMIT_RATE_LIMIT: z.preprocess(emptyToUndefined, z.coerce.number().int().positive().default(20)),
+
   // Admin dashboard: secret that signs the login tokens (JWT, HS256). Required except in tests.
   JWT_SECRET: z.preprocess(
     emptyToUndefined,
@@ -78,6 +92,9 @@ export const env = Object.freeze(parsed.data);
 // IVR auth fails closed in production when nothing is configured (users API keeps working)
 if (env.NODE_ENV === 'production' && !env.IVR_SECRET && env.IVR_ALLOWED_IPS.length === 0) {
   console.warn('IVR_SECRET / IVR_ALLOWED_IPS not set: /api/ivr will reject all requests');
+}
+if (env.PUBLIC_FORM_ENABLED && env.NODE_ENV === 'production' && !(env.TURNSTILE_SECRET_KEY && env.TURNSTILE_SITE_KEY)) {
+  console.warn('TURNSTILE_SITE_KEY / TURNSTILE_SECRET_KEY not set: the public form cannot send complaints');
 }
 if (env.NODE_ENV === 'production' && env.LOG_FULL_ID) {
   console.warn('LOG_FULL_ID=true in production: full ID numbers will be written to logs');

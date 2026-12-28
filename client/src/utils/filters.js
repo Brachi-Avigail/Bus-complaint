@@ -23,6 +23,7 @@ export const defaultFilters = (today = dayjs()) => ({
   submittedFrom: '',
   submittedTo: '',
   reasonId: '',
+  channel: '',
 });
 
 /** Number of filters that are not empty (for the "סינון" button on mobile). */
@@ -42,6 +43,7 @@ export const toQuery = (f = {}) => {
     submittedFrom: f.submittedFrom,
     submittedTo: f.submittedTo,
     reasonId: f.reasonId,
+    channel: f.channel,
   };
   return Object.fromEntries(Object.entries(q).filter(([, v]) => v !== '' && v != null));
 };
@@ -82,5 +84,6 @@ export const matchesFilters = (row, f = {}) => {
   if (f.submittedTo && submitted > f.submittedTo) return false;
 
   if (f.reasonId && Number(f.reasonId) !== row.reason?.id) return false;
+  if (f.channel && row.channel !== f.channel) return false;
   return true;
 };

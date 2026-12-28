@@ -159,3 +159,25 @@ export const getTripStopsForComplaint = async ({ tripKey, serviceDate, stopCode 
     plannedAtStop: msToLocal(localToMs(`${serviceDate}T00:00:00`) + boarding.departure_sec * 1000),
   };
 };
+
+/**
+ * Numbers of the lines that stop at the stop, in the current schedule, in numeric order.
+ * A stop_code can appear on several rows (platforms); the lines of all of them count.
+ * @param {number} stopCode
+ * @returns {Promise<string[]>} e.g. ['59', '480', '480א']
+ */
+export const getLinesAtStop = async (stopCode) => {
+  const { data, error } = await supabase
+    .from('gtfs_stops')
+    .select('gtfs_pattern_stops(gtfs_patterns(gtfs_routes(route_short_name)))')
+    .eq('stop_code', stopCode);
+  if (error) throw dbError(error);
+  const lines = new Set();
+  for (const stop of data ?? []) {
+    for (const ps of stop.gtfs_pattern_stops) {
+      const line = ps.gtfs_patterns?.gtfs_routes?.route_short_name;
+      if (line) lines.add(line);
+    }
+  }
+  return [...lines].sort((a, b) => a.localeCompare(b, 'he', { numeric: true }));
+};

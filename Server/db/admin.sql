@@ -1,6 +1,6 @@
 -- Admin dashboard: admins table and the read functions used by /api/complaints.
 -- Safe to run repeatedly: npm run db:admin (or once in the Supabase SQL editor).
--- Run db/complaints.sql first (it creates complaints.caller_phone, used below).
+-- Run db/complaints.sql first (it creates complaints.caller_phone and channel, used below).
 -- Rollback: db/admin_rollback.sql (npm run db:admin:rollback -- --yes).
 --
 -- The functions read only public.complaints, public.users and public.complaint_reasons.
@@ -29,9 +29,14 @@ CREATE TABLE IF NOT EXISTS public.admins (
 --   p_after_id                         complaints with a larger id (catch-up after a lost connection)
 --   p_sort                             key from the list below; unknown -> submittedAt
 --   p_limit                            NULL = every row (export)
+--   p_channel                          'ivr' or 'web'
+-- The version without p_channel is dropped first (a new argument would add an overload).
+-- An older server keeps working: it passes arguments by name, and p_channel has a default.
 -- Times are returned as Israel local time 'YYYY-MM-DDTHH:MI:SS' (no time zone).
 -- total and stats cover all filtered rows, not only the page.
 -- ---------------------------------------------------------------------------
+DROP FUNCTION IF EXISTS public.admin_search_complaints(text, text, time, time, text, text, date, date, date, date,
+  smallint, bigint, bigint, text, text, integer, integer);
 CREATE OR REPLACE FUNCTION public.admin_search_complaints(
   p_line            text     DEFAULT NULL,
   p_operator        text     DEFAULT NULL,
@@ -49,7 +54,8 @@ CREATE OR REPLACE FUNCTION public.admin_search_complaints(
   p_sort            text     DEFAULT 'submittedAt',
   p_dir             text     DEFAULT 'desc',
   p_limit           integer  DEFAULT 20,
-  p_offset          integer  DEFAULT 0
+  p_offset          integer  DEFAULT 0,
+  p_channel         text     DEFAULT NULL
 )
 RETURNS jsonb
 LANGUAGE plpgsql
@@ -77,6 +83,7 @@ BEGIN
     WHEN 'departureTime'   THEN ARRAY['f.departure_time']
     WHEN 'reason'          THEN ARRAY['f.reason_description']
     WHEN 'arrivalTime'     THEN ARRAY['f.arrival_time']
+    WHEN 'channel'         THEN ARRAY['f.channel']
     WHEN 'id'              THEN ARRAY[]::text[]
     ELSE ARRAY['f.submitted_at']
   END;
@@ -113,6 +120,7 @@ BEGIN
         AND ($11 IS NULL OR c.reason_id = $11)
         AND ($12 IS NULL OR c.complaint_id = $12)
         AND ($13 IS NULL OR c.complaint_id > $13)
+        AND ($16 IS NULL OR c.channel = $16)
     ),
     page AS (
       SELECT f.*, row_number() OVER (ORDER BY %1$s) AS ord
@@ -132,6 +140,9 @@ BEGIN
                  'customerId',       p.tz,
                  'customerPhone',    p.phone,
                  'callerPhone',      p.caller_phone,
+                 'channel',          p.channel,
+                 'contactName',      NULLIF(concat_ws(' ', p.contact_first_name, p.contact_last_name), ''),
+                 'contactEmail',     p.contact_email,
                  'waitingStop',      jsonb_build_object('code', p.waiting_stop_code, 'name', p.waiting_stop_name),
                  'line',             p.line_number,
                  'operator',         p.agency_name,
@@ -148,7 +159,8 @@ BEGIN
   INTO v_result
   USING p_line, p_operator, p_departure_from, p_departure_to, p_customer_id, p_customer_phone,
         p_problem_from, p_problem_to, p_submitted_from, p_submitted_to, p_reason_id,
-        p_complaint_id, p_after_id, p_limit, GREATEST(coalesce(p_offset, 0), 0);
+        p_complaint_id, p_after_id, p_limit, GREATEST(coalesce(p_offset, 0), 0),
+        p_channel;
 
   RETURN v_result;
 END $$;
@@ -181,7 +193,7 @@ ALTER TABLE public.admins ENABLE ROW LEVEL SECURITY;
 DO $$
 DECLARE
   search_fn  text := 'public.admin_search_complaints(text, text, time, time, text, text, date, date, date, date, '
-                     'smallint, bigint, bigint, text, text, integer, integer)';
+                     'smallint, bigint, bigint, text, text, integer, integer, text)';
   options_fn text := 'public.admin_complaint_filter_options()';
 BEGIN
   EXECUTE format('REVOKE ALL ON FUNCTION %s FROM PUBLIC', search_fn);

@@ -40,6 +40,13 @@ The server must be running (`cd ../Server && npm run dev`). Sign in with an admi
 | `src/utils/` | `columns.js` (one column list for table, details and Excel), `filters.js`, `format.js`, `reasons.js` (fixed color per reason), `exportExcel.js` |
 | `src/styles/` | `theme.css` (design option 1 colors), `app.css` |
 
+## Public complaint form (`/complaint`)
+
+A second page of the same build: `complaint.html` and `src/public-form/` (no login, no dashboard code). It imports the
+pure validators in `../Server/src/services`, so the browser and the server share the rules. Dev address:
+http://localhost:5173/complaint, with `PUBLIC_FORM_ENABLED=true` in the server's `.env`.
+`formState.js` holds the state rules, `messages.js` all error texts. See `Server/README.md` for the API and settings.
+
 ## Security
 
 - The login token is in an httpOnly cookie: page scripts never see it. The dashboard keeps only the username and expiry time.

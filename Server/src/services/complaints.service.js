@@ -16,12 +16,30 @@ import { AppError } from '../utils/AppError.js';
  * @throws {AppError} 500 on any database error (nothing is stored then).
  *   The message never contains the row values (Postgres puts them in error.details).
  */
-export const submitIvrComplaint = async (c) => {
-  const { data, error } = await supabase.rpc('ivr_submit_complaint', {
-    p_call_id: c.callId,
+export const submitIvrComplaint = (c) =>
+  store('ivr_submit_complaint', { ...tripParams(c), p_call_id: c.callId, p_source: c.source ?? 'confirmed' });
+
+/**
+ * Stores a complaint of the public web form (SQL submit_complaint), same rules and result as
+ * submitIvrComplaint, without a callId. The typed name, phone and email are kept in the
+ * complaint; an existing user only gets an email or a name that was missing.
+ */
+export const submitComplaint = (c) =>
+  store('submit_complaint', {
+    ...tripParams(c),
+    p_channel: c.channel,
+    p_call_id: null,
+    p_first_name: c.firstName,
+    p_last_name: c.lastName,
+    p_email: c.email,
+  });
+
+// Arguments both functions share. Without submittedAt the database uses the current time.
+function tripParams(c) {
+  return {
     p_tz: c.tz,
     p_phone: c.phone,
-    p_submitted_at: c.submittedAt,
+    p_submitted_at: c.submittedAt ?? null,
     p_incident_date: c.incidentDate,
     p_line_number: c.lineNumber,
     p_waiting_stop_code: c.waitingStop.code,
@@ -37,8 +55,11 @@ export const submitIvrComplaint = async (c) => {
     p_hist_trip_key: c.histTripKey,
     p_planned_arrival_at: c.plannedArrivalAt ?? null,
     p_actual_arrival_at: c.actualArrivalAt ?? null,
-    p_source: c.source ?? 'confirmed',
-  });
+  };
+}
+
+async function store(fn, params) {
+  const { data, error } = await supabase.rpc(fn, params);
   if (error) throw new AppError(error.message || 'Database error', 500, { code: error.code });
 
   const row = Array.isArray(data) ? data[0] : data;
@@ -49,7 +70,7 @@ export const submitIvrComplaint = async (c) => {
     userCreated: row.user_created,
     duplicate: row.duplicate === true,
   };
-};
+}
 
 /**
  * Complaints this user already filed (in other calls) about one trip at one waiting stop,

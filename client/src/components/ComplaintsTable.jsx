@@ -1,5 +1,5 @@
 import { COLUMNS } from '../utils/columns.js';
-import { EMPTY } from '../utils/format.js';
+import { EMPTY, formatDateTime } from '../utils/format.js';
 import { ReasonTag } from './ReasonTag.jsx';
 
 const SKELETON_ROWS = 8;
@@ -77,7 +77,7 @@ export function ComplaintsTable({ rows, status, sort, onSort, onOpen, highlighte
             onOpen(row, e.currentTarget);
           }
         }}
-        aria-label={`תלונה מתאריך ${COLUMNS[3].text(row)}, לחץ לפרטים`}
+        aria-label={`תלונה מתאריך ${formatDateTime(row.submittedAt)}, לחץ לפרטים`}
       >
         {COLUMNS.map((c) => (
           <Cell key={c.key} column={c} row={row} />

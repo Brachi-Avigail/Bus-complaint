@@ -1,0 +1,46 @@
+swimlane TB
+  subgraph OUT["ספקים חיצוניים"]
+    cf["Cloudflare Turnstile,<br/>Resend (מייל)"]:::nw
+    yem["ימות המשיח"]:::ex
+  end
+  subgraph DB["Supabase"]
+    gt[("gtfs_*, hist_*<br/>לוחות זמנים")]:::ex
+    iv["ivr_submit_complaint<br/>הופכת למעטפת"]:::ch
+    rp["submit_complaint<br/>שמירה מכל ערוץ"]:::nw
+    ct[("complaints, users<br/>נוספות עמודות")]:::ch
+  end
+  subgraph SV["services"]
+    web["webComplaint.service.js<br/>תהליך ההגשה מהטופס"]:::nw
+    tsv["turnstile.service.js,<br/>email.service.js"]:::nw
+    ivr["ivr.service.js<br/>שלבי השיחה וההקראה"]:::ch
+    chk["complaintChecks.service.js<br/>שכבת בדיקות משותפת"]:::nw
+    low["stops, lines, dateValidator,<br/>contactValidator"]:::ch
+    low2["reasons, departureTime,<br/>idValidator"]:::ex
+    sav["complaints.service.js<br/>שמירה ומניעת כפילות"]:::ch
+  end
+  subgraph EX["נתיבי Express"]
+    rpub["/api/public/*<br/>public.routes.js"]:::nw
+    rstop["/api/stops/:code<br/>stops.routes.js"]:::ch
+    rivr["/api/ivr<br/>ivr.routes.js"]:::ex
+  end
+  subgraph CL["client/"]
+    form["הטופס הציבורי<br/>complaint.html"]:::nw
+  end
+  form --> rpub
+  yem --> rivr
+  rpub --> web
+  rivr --> ivr
+  web --> tsv
+  tsv --> cf
+  web --> chk
+  ivr --> chk
+  chk --> low
+  chk --> low2
+  rstop --> low
+  low --> gt
+  web --> sav
+  ivr --> sav
+  sav --> iv
+  sav --> rp
+  iv --> rp
+  rp --> ct

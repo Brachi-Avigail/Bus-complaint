@@ -1,4 +1,7 @@
 import { z } from 'zod';
+import { PHONE_PATTERN } from '../services/contactValidator.js';
+
+export { PHONE_PATTERN };
 
 // Israeli ID (teudat zehut): up to 9 digits
 const tz = z
@@ -8,7 +11,6 @@ const tz = z
 
 // Phone: matches DB constraint users_phone_check (db/complaints.sql): starts with 0,
 // 9-10 digits, no dashes
-export const PHONE_PATTERN = /^0\d{8,9}$/;
 const phone = z
   .string()
   .trim()

@@ -1,6 +1,8 @@
 import { EMPTY, formatDate, formatDateTime, formatPhone, formatStop, formatTime } from './format.js';
 import { isLateDeparture } from './reasons.js';
 
+const CHANNELS = { ivr: 'טלפון', web: 'אתר' };
+
 /**
  * Complaint table columns, in order (right to left). One definition for the table,
  * the details window and the Excel file, so all three always match.
@@ -28,6 +30,14 @@ export const COLUMNS = [
     numeric: true,
     width: 15,
   },
+  { key: 'channel', label: 'ערוץ', text: (r) => CHANNELS[r.channel] ?? EMPTY, width: 9 },
+];
+
+// Details window and Excel only: what the visitor typed in the web form (empty for phone complaints)
+export const DETAIL_COLUMNS = [
+  ...COLUMNS,
+  { key: 'contactName', label: 'שם הפונה', text: (r) => r.contactName ?? EMPTY, width: 20 },
+  { key: 'contactEmail', label: 'מייל', text: (r) => r.contactEmail ?? EMPTY, width: 28 },
 ];
 
 // A new sort column starts newest/largest first for dates, A-Z for the rest

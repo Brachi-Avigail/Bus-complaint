@@ -1,0 +1,26 @@
+swimlane TB
+  subgraph DB["Supabase"]
+    as["admin_search_complaints<br/>נוסף סינון לפי ערוץ"]:::ch
+    ct[("complaints, users")]:::ch
+  end
+  subgraph SV["services"]
+    src["webComplaint.service.js,<br/>ivr.service.js"]:::ch
+    evt["complaintEvents.js<br/>publishComplaintCreated"]:::ex
+    adm["adminComplaints.service.js"]:::ch
+  end
+  subgraph EX["נתיבי Express"]
+    str["/api/complaints/stream<br/>עדכון חי"]:::ex
+    radm["/api/complaints<br/>רשימה, סינון, אקסל"]:::ch
+  end
+  subgraph CL["client/"]
+    live["דשבורד: עדכון חי<br/>filters.js"]:::ch
+    dash["דשבורד: טבלה וסינון<br/>columns.js, FilterBar.jsx"]:::ch
+  end
+  src -->|תלונה חדשה נשמרה| evt
+  evt --> str
+  str --> live
+  evt --> adm
+  dash --> radm
+  radm --> adm
+  adm --> as
+  as --> ct

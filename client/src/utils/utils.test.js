@@ -2,7 +2,7 @@ import { describe, expect, test } from 'vitest';
 import dayjs from 'dayjs';
 import { formatDate, formatDateTime, formatPhone, formatStop, formatTime } from './format.js';
 import { activeFilterCount, defaultFilters, matchesFilters, toQuery } from './filters.js';
-import { COLUMNS } from './columns.js';
+import { DETAIL_COLUMNS, COLUMNS } from './columns.js';
 import { exportFileName, buildWorkbook } from './exportExcel.js';
 
 const ROW = {
@@ -21,6 +21,9 @@ const ROW = {
   reason: { id: 2, description: 'יציאה מאוחרת' },
   actualArrivalAt: '2026-12-08T23:50:00',
   plannedArrivalAt: '2026-12-08T23:30:00',
+  channel: 'web',
+  contactName: 'דוד כהן',
+  contactEmail: 'visitor@example.com',
 };
 
 describe('format', () => {
@@ -44,9 +47,9 @@ describe('columns', () => {
     expect(COLUMNS.map((c) => c.label)).toEqual([
       'ת"ז הממתין', 'טלפון הממתין', 'טלפון בפנייה', 'תאריך ושעת הגשת התלונה', 'תאריך הבעיה',
       'התחנה בה המתין', 'קו', 'חברה מפעילה', 'תחנת מוצא', 'תחנת יעד', 'שעת יציאה',
-      'סיבת התלונה', 'שעת הגעה לתחנה',
+      'סיבת התלונה', 'שעת הגעה לתחנה', 'ערוץ',
     ]);
-    const arrival = COLUMNS.at(-1);
+    const arrival = COLUMNS.find((c) => c.key === 'arrivalTime');
     expect(arrival.text(ROW)).toBe('23:50');
     expect(arrival.text({ ...ROW, reason: { id: 1, description: 'אי יציאה' }, actualArrivalAt: null })).toBe('—');
   });
@@ -82,6 +85,9 @@ describe('filters', () => {
     expect(matchesFilters(ROW, { submittedFrom: '2026-12-09', submittedTo: '2026-12-09' })).toBe(true);
     expect(matchesFilters(ROW, { submittedTo: '2026-12-08' })).toBe(false);
     expect(matchesFilters(ROW, { reasonId: '1' })).toBe(false);
+    expect(matchesFilters(ROW, { channel: 'web' })).toBe(true);
+    expect(matchesFilters(ROW, { channel: 'ivr' })).toBe(false);
+    expect(toQuery({ channel: 'ivr' })).toEqual({ channel: 'ivr' });
   });
 
   test('departure time range, including over midnight', () => {
@@ -106,10 +112,11 @@ describe('excel', () => {
     await wb.xlsx.load(buffer);
     const sheet = wb.getWorksheet('תלונות');
     expect(sheet.views[0].rightToLeft).toBe(true);
-    expect(sheet.getRow(1).values.slice(1)).toEqual(COLUMNS.map((c) => c.label));
+    expect(sheet.getRow(1).values.slice(1)).toEqual(DETAIL_COLUMNS.map((c) => c.label));
     expect(sheet.getRow(2).values.slice(1)).toEqual([
       '012345678', '050-1234567', '052-9876543', '09/12/2026 08:42', '08/12/2026',
       '21154, תחנה מרכזית ירושלים', '480', 'אגד', '1, מוצא', '2, יעד', '23:15', 'יציאה מאוחרת', '23:50',
+      'אתר', 'דוד כהן', 'visitor@example.com',
     ]);
   });
 });

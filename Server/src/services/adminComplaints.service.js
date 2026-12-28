@@ -26,6 +26,8 @@ const toParams = (f = {}) => ({
   p_submitted_from: f.submittedFrom ?? null,
   p_submitted_to: f.submittedTo ?? null,
   p_reason_id: f.reasonId ?? null,
+  // Sent only when set: the dashboard then also works before db/admin.sql is updated
+  ...(f.channel ? { p_channel: f.channel } : {}),
   p_sort: f.sortBy ?? 'submittedAt',
   p_dir: f.sortDir ?? 'desc',
 });

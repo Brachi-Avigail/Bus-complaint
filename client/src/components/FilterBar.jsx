@@ -124,6 +124,15 @@ export function FilterBar({ value, options, onChange, onApply, onClear }) {
             </select>
           </div>
 
+          <div className="field">
+            <label htmlFor={id('channel')}>ערוץ</label>
+            <select {...field('channel')}>
+              <option value="">הכול</option>
+              <option value="ivr">טלפון</option>
+              <option value="web">אתר</option>
+            </select>
+          </div>
+
           <div className="filter-actions">
             <button type="submit" className="btn primary">
               <FilterIcon />

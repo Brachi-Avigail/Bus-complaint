@@ -1,0 +1,14 @@
+flowchart TB
+  a(["POST /api/public/complaints"]):::nw --> b
+  b{{"1. הטופס פעיל, ובתוך<br/>מגבלת הקצב?"}}:::nw -->|לא| eb["503 FORM_DISABLED<br/>או 429 RATE_LIMITED"]:::er
+  b -->|כן| c{{"2. מבנה הבקשה תקין<br/>והשדה הסמוי ריק?"}}:::nw
+  c -->|לא| ec["400 BAD_REQUEST<br/>או 403 CAPTCHA_FAILED"]:::er
+  c -->|כן| h["3. תאריך, שעה, תחנה,<br/>והקו עובר בה<br/>validateIsoIncidentDate,<br/>checkStop, checkLineAtStop"]:::nw
+  h --> j["4. נסיעה קיימת, לא עתידית,<br/>ואותה נסיעה שהוצגה לפונה<br/>findTripCandidates"]:::nw
+  j --> k["5. הסיבה פעילה, ובסיבה 2<br/>שעת ההגעה תקינה<br/>getActiveReasons, checkArrival"]:::nw
+  k --> f["6. תעודת זהות, שם, טלפון ומייל<br/>validateIsraeliId,<br/>contactValidator.js"]:::nw
+  h -.->|שגיאה| x["רשימת השגיאות:<br/>שדה וקוד לכל שגיאה"]:::er
+  j -.->|שגיאה| x
+  k -.->|שגיאה| x
+  f -.->|שגיאה| x
+  f --> z(["המשך בתרשים 9"]):::nw

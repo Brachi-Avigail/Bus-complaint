@@ -40,6 +40,11 @@ const envSchema = z.object({
   IVR_MAX_ATTEMPTS: z.preprocess(emptyToUndefined, z.coerce.number().int().min(0).max(10).default(0)),
   // Requests per minute per IP on /api/ivr
   IVR_RATE_LIMIT: z.preprocess(emptyToUndefined, z.coerce.number().int().positive().default(300)),
+  // false = every IVR sentence is read by TTS, even when it has a recording (ivrRecordings.js)
+  IVR_USE_RECORDINGS: z.preprocess(
+    emptyToUndefined,
+    z.enum(['true', 'false']).default('true').transform((v) => v === 'true')
+  ),
   // Express "trust proxy" (needed behind ngrok / a load balancer for correct req.ip). e.g. 1, true
   TRUST_PROXY: z.preprocess(emptyToUndefined, z.string().optional()),
 

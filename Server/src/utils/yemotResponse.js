@@ -12,9 +12,15 @@
 //   - "id_list_message=...&go_to_folder=hangup" (each part is documented, the combination is not).
 //   - Playback type spelling "No" (docs list it as "NO"/"No" in different places).
 //   - An empty body as the answer to a hangup notification.
+//   - "f-/<folder>/<name>" plays a file, name without ".wav" (source: the yemot-router2 library,
+//     not the official docs), and what is heard when it is missing.
+import { env } from '../config/env.js';
+import { ivrRecordings, RECORDINGS_FOLDER } from '../config/ivrRecordings.js';
 import { sanitizeText, sendYemot } from './yemot.js';
 
 const VAR_NAME = /^[A-Za-z_][A-Za-z0-9_]*$/;
+// Recording file name: no extension and no path. "." "-" "," "&" "=" would break the response.
+const RECORDING_NAME = /^[a-z0-9_]+$/;
 
 const yesNo = (value) => (value ? 'yes' : 'no');
 
@@ -25,14 +31,61 @@ export const digits = (value) => {
   return { part: `d-${text}` };
 };
 
-// Builds message parts. Strings become TTS ("t-"), digits() objects are kept as is.
+// Value that changes (stop name, line, time, ...): always TTS, even when its text happens to
+// equal a recorded sentence
+export const dynamic = (value) => ({ dynamic: value });
+
+// One sentence made of fixed pieces (strings) and dynamic() values. Neighbouring pieces without
+// a recording are read as one "t-" part, so the sentence sounds the same as a single string.
+export const phrase = (...pieces) => ({ pieces });
+
+const isDynamic = (item) => typeof item === 'object' && item !== null && 'dynamic' in item;
+
+// Message part that plays a recording (docs: "f-" type)
+export const recordingPart = (name) => {
+  if (typeof name !== 'string' || !RECORDING_NAME.test(name)) {
+    throw new Error(`Invalid recording file name: ${name}`);
+  }
+  return `f-${RECORDINGS_FOLDER}/${name}`;
+};
+
+// Refuse to start with an invalid file name, instead of failing in the middle of a call
+Object.values(ivrRecordings).forEach(recordingPart);
+
+const phraseParts = (pieces, recordings) => {
+  const parts = [];
+  let text = [];
+  const flushText = () => {
+    const clean = sanitizeText(text.join(' '));
+    if (clean) parts.push(`t-${clean}`);
+    text = [];
+  };
+  for (const piece of pieces) {
+    if (isDynamic(piece)) {
+      text.push(piece.dynamic ?? '');
+    } else if (Object.hasOwn(recordings, piece)) {
+      flushText();
+      parts.push(recordingPart(recordings[piece]));
+    } else {
+      text.push(piece ?? '');
+    }
+  }
+  flushText();
+  return parts;
+};
+
+// Builds message parts. Strings become a recording ("f-") when they have one, otherwise TTS ("t-").
+// digits() objects are kept as is, dynamic() values are always TTS, phrase() may mix both.
 // ['a', digits('12'), 'b'] -> "t-a.d-12.t-b"
-export const messageParts = (items) =>
+export const messageParts = (
+  items,
+  { recordings = ivrRecordings, useRecordings = env.IVR_USE_RECORDINGS } = {}
+) =>
   []
     .concat(items)
-    .map((item) => (typeof item === 'object' && item?.part ? item.part : sanitizeText(item)))
-    .filter(Boolean)
-    .map((part) => (/^d-\d+$/.test(part) ? part : `t-${part}`))
+    .flatMap((item) =>
+      item?.part ? [item.part] : phraseParts(item?.pieces ?? [item], useRecordings ? recordings : {})
+    )
     .join('.');
 
 // Kept for readability where only text is played

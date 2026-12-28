@@ -1,7 +1,12 @@
-// All IVR voice prompts (Hebrew TTS) in one place.
-// Each message is an array of sentences. Every sentence becomes a separate "t-" part,
-// so do not use "." or "-" inside a sentence (Yemot treats them as separators).
+// All IVR voice prompts (Hebrew) in one place.
+// Each message is an array of sentences. Every sentence becomes a separate "t-" part (TTS), or an
+// "f-" part when it has a recording in ivrRecordings.js: changing a recorded sentence here turns it
+// back to TTS until the key there is changed too.
+// Do not use "." or "-" inside a sentence (Yemot treats them as separators).
+// Values that change go in dynamic(), inside a phrase() with the fixed pieces around them.
 // Write numbers as words ("אחת", not "1") so the TTS reads them naturally.
+import { dynamic, phrase } from '../utils/yemotResponse.js';
+
 const DIGIT_WORDS = ['אפס', 'אחת', 'שתיים', 'שלוש', 'ארבע', 'חמש', 'שש', 'שבע', 'שמונה', 'תשע'];
 
 export const ivrMessages = Object.freeze({
@@ -23,7 +28,7 @@ export const ivrMessages = Object.freeze({
   ],
   invalidDate: ['התאריך שהוקש אינו תקין', 'נא נסה שוב'],
   dateOutOfRange: ['ניתן לדווח על תקלה עד שלושים יום אחורה', 'נא נסה שוב'],
-  enterStation: ['אנא הקש את מספר התחנה של התחנה בה המתנת לאוטובוס ולסיום הקש סולמית'],
+  enterStation: ['נא הקש את מספר התחנה בה המתנת לאוטובוס ולסיום הקש סולמית'],
   reenterStation: ['הקש שוב מספר תחנה ולסיום הקש סולמית'],
   invalidStation: ['מספר התחנה שהוקש אינו תקין', 'נא נסה שוב'],
   stationNotFound: ['מספר התחנה שהוקש לא נמצא', 'נא נסה שוב'],
@@ -31,7 +36,10 @@ export const ivrMessages = Object.freeze({
   reenterLine: ['הקש שוב את מספר הקו ולאחריו הקש סולמית'],
   invalidLine: ['מספר הקו שהוקש אינו תקין', 'נא נסה שוב'],
   // "קו 999 אינו עובר בתחנה מחלף חמד. נא נסה שוב"
-  lineNotAtStation: (line, stopName) => [`קו ${line} אינו עובר בתחנה ${stopName}`, 'נא נסה שוב'],
+  lineNotAtStation: (line, stopName) => [
+    phrase('קו', dynamic(line), 'אינו עובר בתחנה', dynamic(stopName)),
+    'נא נסה שוב',
+  ],
   enterTime: [
     'נא הקש את שעת היציאה המתוכננת של האוטובוס מתחנת המוצא',
     'שעות ודקות בארבע ספרות ולאחריו הקש סולמית',
@@ -46,19 +54,30 @@ export const ivrMessages = Object.freeze({
   // ends: { from, to } of the line at the station, or null when it has several directions there
   noTripAtTime: (line, ends, time) => [
     ends
-      ? `אין נסיעה לקו ${line} מכיוון ${ends.from} לכיוון ${ends.to} בשעה ${time}`
-      : `אין נסיעה לקו ${line} בשעה ${time}`,
+      ? phrase(
+          'אין נסיעה לקו',
+          dynamic(line),
+          'מכיוון',
+          dynamic(ends.from),
+          'לכיוון',
+          dynamic(ends.to),
+          'בשעה',
+          dynamic(time)
+        )
+      : phrase('אין נסיעה לקו', dynamic(line), 'בשעה', dynamic(time)),
     'נא נסה שוב',
   ],
   // Several directions left at that time: "לנסיעה לכיוון <destination> הקש אחת" ...
   chooseDirection: (destinations) =>
-    destinations.map((to, i) => `לנסיעה לכיוון ${to} הקש ${DIGIT_WORDS[i + 1]}`),
-  towards: (destination) => `לכיוון ${destination}`,
+    destinations.map((to, i) =>
+      phrase('לנסיעה לכיוון', dynamic(to), 'הקש', dynamic(DIGIT_WORDS[i + 1]))
+    ),
+  towards: (destination) => phrase('לכיוון', dynamic(destination)),
   // Followed by the list of active reasons: "<description> הקש" + the code digit by digit
   enterReason: ['נא הקש מספר סיבת התלונה ובסיום הקש סולמית'],
   reenterReason: ['הקש שוב מספר סיבת התלונה ובסיום הקש סולמית'],
   invalidReason: ['מספר הסיבה שהוקש אינו תקין', 'נא נסה שוב'],
-  reasonOption: (description) => `${description} הקש`,
+  reasonOption: (description) => phrase(dynamic(description), 'הקש'),
   // Late departure only: when the bus actually reached the caller's station
   enterArrival: [
     'נא הקש את שעת הגעת האוטובוס לתחנה',

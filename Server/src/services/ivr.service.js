@@ -1,6 +1,12 @@
 import { env } from '../config/env.js';
 import { ivrMessages } from '../config/ivrMessages.js';
-import { readDigits, digits, messageAndHangup, emptyResponse } from '../utils/yemotResponse.js';
+import {
+  readDigits,
+  digits,
+  dynamic,
+  messageAndHangup,
+  emptyResponse,
+} from '../utils/yemotResponse.js';
 import { validateIsraeliId, maskId, ID_MIN_LENGTH } from './idValidator.js';
 import * as callState from './callStateStore.js';
 import { routeEnds } from './lines.service.js';
@@ -245,17 +251,17 @@ const summaryPrompt = (d) => {
     labels.id,
     digits(d.keyedId),
     labels.date,
-    formatHebrewDate(d.date),
+    dynamic(formatHebrewDate(d.date)),
     labels.station,
-    d.station.name,
+    dynamic(d.station.name),
     labels.line,
-    d.line,
+    dynamic(d.line),
     labels.time,
-    d.time,
+    dynamic(d.time),
     ...(destination ? [ivrMessages.towards(destination)] : []),
     labels.reason,
-    d.reason.description,
-    ...(late ? [labels.arrival, d.arrival.time] : []),
+    dynamic(d.reason.description),
+    ...(late ? [labels.arrival, dynamic(d.arrival.time)] : []),
     ...ivrMessages.summaryMenu(late),
   ];
 };

@@ -6,7 +6,7 @@
 // Add a line only after the file was uploaded to Yemot: the server cannot see which files exist
 // there, so a missing file does not fall back to TTS by itself.
 // List of all recordings and their status: docs/ivr-recordings.csv
-// Turn all recordings off: IVR_USE_RECORDINGS=false
+// Played only when IVR_USE_RECORDINGS=true (default false = everything is read by TTS)
 export const ivrRecordings = Object.freeze({
   'שלום וברוכים הבאים למערכת תלונות אוטובוסים': '001_welcome',
   'נא הקש מספר תעודת זהות ולסיום הקש סולמית': '004_enter_id',

@@ -14,6 +14,7 @@ Object.assign(process.env, {
   IVR_MAX_ATTEMPTS: '0', // no limit
   IVR_RATE_LIMIT: '10000', // this file sends far more than the production limit per minute
   LOG_FULL_ID: 'false',
+  IVR_USE_RECORDINGS: 'false', // the expected answers are the TTS texts, whatever is recorded
   TRUST_PROXY: '',
 });
 
@@ -311,7 +312,7 @@ const RETRY_READ =
   ID_OPTIONS;
 const REENTER_READ = 'read=t-הקש שוב תעודת זהות ולסיום הקש סולמית' + ID_OPTIONS;
 const STATION_READ =
-  'read=t-אנא הקש את מספר התחנה של התחנה בה המתנת לאוטובוס ולסיום הקש סולמית=STATION,no,,1,10,No,yes,no';
+  'read=t-נא הקש את מספר התחנה בה המתנת לאוטובוס ולסיום הקש סולמית=STATION,no,,1,10,No,yes,no';
 const DETAILS_RECEIVED = 'id_list_message=t-תודה.t-הפרטים התקבלו&go_to_folder=hangup';
 const STATION_OPTIONS = '=STATION,no,,1,10,No,yes,no';
 const STATION_REENTER_READ = 'read=t-הקש שוב מספר תחנה ולסיום הקש סולמית' + STATION_OPTIONS;

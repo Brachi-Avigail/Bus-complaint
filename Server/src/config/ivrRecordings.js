@@ -9,6 +9,7 @@
 // Turn all recordings off: IVR_USE_RECORDINGS=false
 export const ivrRecordings = Object.freeze({
   'שלום וברוכים הבאים למערכת תלונות אוטובוסים': '001_welcome',
+  'נא הקש מספר תעודת זהות ולסיום הקש סולמית': '004_enter_id',
 });
 
 // Yemot folder that holds the recordings, as a full path. The extension that calls this server

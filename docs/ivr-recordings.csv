@@ -2,7 +2,7 @@
 1,001_welcome,שלום וברוכים הבאים למערכת תלונות אוטובוסים,קבוע,"welcome (msg:8). שיחה חדשה, לפני שלב id (svc:1103), ואחריו מיד 004. אותו טקסט הוא ברירת המחדל של YEMOT_WELCOME_TEXT (env.js:21), שמושמע במסלול /yemot/incoming (yemot.controller.js:31).",פעיל
 2,002_hidden_number,לא ניתן להגיש תלונה ממספר חסוי או לא מזוהה,קבוע,"phoneNotIdentified משפט 1 (msg:100). בקשה ראשונה של שיחה ממספר חסוי או לא תקין, לפני כל שלב (svc:1073). אחריו 003 וניתוק.",אין
 3,003_call_from_known_number,נא התקשר ממספר מזוהה,קבוע,phoneNotIdentified משפט 2 (msg:100). ניתוק אחריו.,אין
-4,004_enter_id,נא הקש מספר תעודת זהות ולסיום הקש סולמית,קבוע,"enterId (msg:9). שלב id: אחרי 001 (svc:1103), כשלא הוקש דבר (svc:774), ואחרי ת""ז שגויה: 005, 006, 004 (svc:803).",אין
+4,004_enter_id,נא הקש מספר תעודת זהות ולסיום הקש סולמית,קבוע,"enterId (msg:9). שלב id: אחרי 001 (svc:1103), כשלא הוקש דבר (svc:774), ואחרי ת""ז שגויה: 005, 006, 004 (svc:803).",פעיל
 5,005_invalid_id,מספר תעודת הזהות שהוקש אינו תקין,קבוע,"invalidId משפט 1 (msg:11). שלב id, ת""ז לא תקינה (svc:803).",אין
 6,006_try_again,נא נסה שוב,"קבוע, משותף","משפט 2 של 13 הודעות: invalidId, invalidDate, dateOutOfRange, invalidStation, stationNotFound, invalidLine, lineNotAtStation, invalidTime, timeInFuture, noTripAtTime, invalidReason, invalidArrival, arrivalInFuture (msg:11-69).",אין
 10,010_reenter_id,הקש שוב תעודת זהות ולסיום הקש סולמית,קבוע,"reenterId (msg:10). סיכום, מקש 2 (הקשה מחודשת, svc:1012) ומקש 3 (שינוי ת""ז, svc:948).",אין

@@ -146,9 +146,9 @@ test('every recording belongs to a fixed text of ivrMessages', () => {
   }
 });
 
-test('the welcome recording is active, the sentence after it stays TTS', () => {
+test('the opening of a call plays its recordings', () => {
   assert.equal(
     messageParts([...ivrMessages.welcome, ...ivrMessages.enterId], { useRecordings: true }),
-    'f-/1/001_welcome.t-נא הקש מספר תעודת זהות ולסיום הקש סולמית'
+    'f-/1/001_welcome.f-/1/004_enter_id'
   );
 });

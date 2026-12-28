@@ -149,6 +149,6 @@ test('every recording belongs to a fixed text of ivrMessages', () => {
 test('the opening of a call plays its recordings', () => {
   assert.equal(
     messageParts([...ivrMessages.welcome, ...ivrMessages.enterId], { useRecordings: true }),
-    'f-/1/001_welcome.f-/1/004_enter_id'
+    'f-/1/000.f-/1/001'
   );
 });

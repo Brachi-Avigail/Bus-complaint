@@ -366,7 +366,7 @@ storage (Redis or a Supabase table). See `services/callStateStore.js`.
 | `LOG_FULL_ID` | `false` | `true` logs the full ID (development only). `false` logs `******782` |
 | `IVR_MAX_ATTEMPTS` | `0` | Wrong attempts per call before hanging up. `0` = no limit |
 | `IVR_RATE_LIMIT` | `300` | Requests per minute per IP on `/api/ivr` |
-| `IVR_USE_RECORDINGS` | `true` | `false` = every sentence is read by TTS, even when `config/ivrRecordings.js` has a recording for it |
+| `IVR_USE_RECORDINGS` | `false` | `true` = play the recordings listed in `config/ivrRecordings.js`. `false` = every sentence is read by TTS |
 | `TRUST_PROXY` | - | Express `trust proxy` value behind ngrok / a load balancer (for example `1`). Needed for `IVR_ALLOWED_IPS` |
 
 Auth rules: if both `IVR_SECRET` and `IVR_ALLOWED_IPS` are set, both must pass.

@@ -48,7 +48,14 @@ const envSchema = z.object({
   // Express "trust proxy" (needed behind ngrok / a load balancer for correct req.ip). e.g. 1, true
   TRUST_PROXY: z.preprocess(emptyToUndefined, z.string().optional()),
 
-  // Public complaint form (/complaint and /api/public). false = the form says it is closed
+  // Address of the dashboard: /<ADMIN_PATH>. Hides the login page, does not replace the password.
+  // Not set = the dashboard is not served
+  ADMIN_PATH: z.preprocess(
+    emptyToUndefined,
+    z.string().regex(/^[A-Za-z0-9-]{8,64}$/, 'ADMIN_PATH must be 8-64 English letters, digits or hyphens').optional()
+  ),
+
+  // Public complaint form (/ and /api/public). false = the form says it is closed
   PUBLIC_FORM_ENABLED: z.preprocess(emptyToUndefined, booleanString),
   // Cloudflare Turnstile keys. Without the secret, production rejects every web complaint
   TURNSTILE_SITE_KEY: z.preprocess(emptyToUndefined, z.string().optional()),
@@ -97,6 +104,9 @@ export const env = Object.freeze(parsed.data);
 // IVR auth fails closed in production when nothing is configured (users API keeps working)
 if (env.NODE_ENV === 'production' && !env.IVR_SECRET && env.IVR_ALLOWED_IPS.length === 0) {
   console.warn('IVR_SECRET / IVR_ALLOWED_IPS not set: /api/ivr will reject all requests');
+}
+if (env.NODE_ENV === 'production' && !env.ADMIN_PATH) {
+  console.warn('ADMIN_PATH not set: the dashboard is not served');
 }
 if (env.PUBLIC_FORM_ENABLED && env.NODE_ENV === 'production' && !(env.TURNSTILE_SECRET_KEY && env.TURNSTILE_SITE_KEY)) {
   console.warn('TURNSTILE_SITE_KEY / TURNSTILE_SECRET_KEY not set: the public form cannot send complaints');

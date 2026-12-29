@@ -41,7 +41,8 @@ The server refuses to start if a required environment variable is missing.
 
 The server serves the built dashboard from `../client/dist` when that folder exists, so the
 dashboard and the API share one origin (the SameSite=Strict login cookie and the live stream need that).
-Client-side routes get `index.html`; `/api`, `/yemot` and `/health` are never rewritten.
+The public complaint form is at `/`. The dashboard is at `/<ADMIN_PATH>`, a secret address set on the host; without
+`ADMIN_PATH` it is not served. Any other address is a 404 (`src/routes/pages.routes.js`).
 
 The `package.json` in the repository root holds the deploy scripts:
 
@@ -53,7 +54,7 @@ The `package.json` in the repository root holds the deploy scripts:
 | Health check   | `/health` |
 
 Environment variables on the host (values never in Git): `NODE_ENV=production`, `SUPABASE_URL`,
-`SUPABASE_KEY`, `JWT_SECRET` (a new value, not the local one), `CORS_ORIGIN` (the site address,
+`SUPABASE_KEY`, `ADMIN_PATH` (8-64 English letters, digits or hyphens), `JWT_SECRET` (a new value, not the local one), `CORS_ORIGIN` (the site address,
 e.g. `https://<name>.onrender.com`), `TRUST_PROXY` (e.g. `1`), `IVR_SECRET` and/or `IVR_ALLOWED_IPS`,
 `YEMOT_WELCOME_TEXT`, `YEMOT_ERROR_TEXT`, `LOG_FULL_ID=false`. `PORT` is set by the host.
 Not needed on the host: `DATABASE_URL`, `ADMIN_USERNAME`, `ADMIN_PASSWORD` (local scripts only).

@@ -8,7 +8,8 @@ import react from '@vitejs/plugin-react';
 // `vite build` does not need it: in production the server serves the built files itself.
 const fromHere = (path) => fileURLToPath(new URL(path, import.meta.url));
 
-// The public form is served at /complaint, as in production (Server/src/app.js)
+// Development: the form is at /complaint and the dashboard at /.
+// In production the form is at / and the dashboard at a secret address (Server/src/routes/pages.routes.js)
 const formAddress = {
   name: 'complaint-form-address',
   configureServer: (server) => {

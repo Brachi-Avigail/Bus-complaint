@@ -319,7 +319,7 @@ test('form settings: reasons and public settings only', async () => {
 });
 
 test('form page policy: Turnstile allowed there, and nowhere else', async () => {
-  const { formPageHeaders } = await import('../src/app.js');
+  const { formPageHeaders } = await import('../src/routes/pages.routes.js');
   let csp;
   formPageHeaders({}, { setHeader: (k, v) => (csp = v) }, () => {});
   assert.match(csp, /script-src 'self' https:\/\/challenges\.cloudflare\.com;/);

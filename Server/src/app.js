@@ -7,19 +7,14 @@ import cookieParser from 'cookie-parser';
 import { env } from './config/env.js';
 import apiRoutes from './routes/index.js';
 import yemotRoutes from './routes/yemot.routes.js';
+import { createPagesRouter } from './routes/pages.routes.js';
 import { notFound } from './middlewares/notFound.js';
 import { errorHandler } from './middlewares/errorHandler.js';
 import { supabase } from './config/supabase.js';
 
-// Built dashboard (client/dist, created by `npm run build` in client/). Served by this server
-// in production, so the dashboard and the API share one origin (login cookie, live updates).
+// Built pages (client/dist, created by `npm run build` in client/). Served by this server
+// in production, so they and the API share one origin (login cookie, live updates).
 const CLIENT_DIST = fileURLToPath(new URL('../../client/dist/', import.meta.url));
-
-const TURNSTILE_ORIGIN = 'https://challenges.cloudflare.com';
-// Replaces the policy set by helmet() on every response
-export const formPageHeaders = helmet.contentSecurityPolicy({
-  directives: { scriptSrc: ["'self'", TURNSTILE_ORIGIN], frameSrc: [TURNSTILE_ORIGIN] },
-});
 
 const app = express();
 
@@ -70,26 +65,9 @@ app.use('/api', apiRoutes);
 // Yemot HaMashiach IVR webhook (plain-text responses, not JSON)
 app.use('/yemot', yemotRoutes);
 
-// Dashboard (only when client/dist exists, e.g. after the production build)
+// Public form at / and the dashboard at /<ADMIN_PATH> (only when client/dist exists)
 if (existsSync(CLIENT_DIST)) {
-  // Hashed file names under /assets never change: cache them for a year
-  // fallthrough: false = a missing asset is a 404, never index.html served as a script
-  app.use(
-    '/assets',
-    express.static(`${CLIENT_DIST}assets`, { immutable: true, maxAge: '1y', fallthrough: false })
-  );
-  // Public complaint form. Before express.static, which would send it with the default policy:
-  // only this page may load the Cloudflare Turnstile script and frame.
-  app.get(['/complaint', '/complaint.html'], formPageHeaders, (req, res) => {
-    res.set('Cache-Control', 'no-cache');
-    res.sendFile(`${CLIENT_DIST}complaint.html`);
-  });
-  app.use(express.static(CLIENT_DIST, { index: false }));
-  // Client-side routes (e.g. /dashboard after a refresh) get index.html; API paths keep their 404
-  app.get(/^\/(?!api(\/|$)|yemot(\/|$)|health(\/|$)).*/, (req, res) => {
-    res.set('Cache-Control', 'no-cache');
-    res.sendFile(`${CLIENT_DIST}index.html`);
-  });
+  app.use(createPagesRouter({ dist: CLIENT_DIST, adminPath: env.ADMIN_PATH }));
 }
 
 // 404 + central error handling (must be last)

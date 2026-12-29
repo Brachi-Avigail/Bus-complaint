@@ -40,7 +40,7 @@ The server must be running (`cd ../Server && npm run dev`). Sign in with an admi
 | `src/utils/` | `columns.js` (one column list for table, details and Excel), `filters.js`, `format.js`, `reasons.js` (fixed color per reason), `exportExcel.js` |
 | `src/styles/` | `theme.css` (design option 1 colors), `app.css` |
 
-## Public complaint form (`/complaint`)
+## Public complaint form (`/` in production, `/complaint` in `npm run dev`)
 
 A second page of the same build: `complaint.html` and `src/public-form/` (no login, no dashboard code). It imports the
 pure validators in `../Server/src/services`, so the browser and the server share the rules. Dev address:

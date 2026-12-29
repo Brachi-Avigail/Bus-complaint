@@ -4,10 +4,12 @@ import { formatDate, formatTime } from '../utils/format.js';
 import { Captcha } from './Captcha.jsx';
 import { describe, Field, FieldNotes } from './Field.jsx';
 import {
-  change, chooseStop, chooseTrip, dateLimits, emptyForm, FIELDS, LATE_REASON, setLines, setServerErrors, setTrips,
+  change, checkLine, chooseStop, chooseTrip, dateLimits, emptyForm, FIELDS, LATE_REASON, setLines, setServerErrors, setTrips,
   toPayload, tripQuery, typeStop, validate,
 } from './formState.js';
+import { LineField } from './LineField.jsx';
 import { fieldMessage, formMessage, LABELS } from './messages.js';
+import { clearContact, CONTACT_FIELDS, loadContact, saveContact } from './savedContact.js';
 import { StopField } from './StopField.jsx';
 
 const TRIPS_PAUSE_MS = 400;
@@ -73,7 +75,9 @@ function ThankYou({ complaintId, email, emailReceipt, onAgain }) {
 }
 
 function Form({ settings, onDone }) {
-  const [state, setState] = useState(emptyForm);
+  const [saved, setSaved] = useState(() => loadContact()); // details kept in this browser, or null
+  const [remember, setRemember] = useState(saved !== null);
+  const [state, setState] = useState(() => emptyForm(saved));
   const [formError, setFormError] = useState(null); // { code, retryAfter }
   const [sending, setSending] = useState(false);
   const [finding, setFinding] = useState(false);
@@ -93,18 +97,22 @@ function Form({ settings, onDone }) {
   };
   const input = (field) => ({ name: field, value: v[field], error: errors[field], onChange: set(field) });
 
-  // Lines of the chosen stop
+  // Lines of the chosen stop: suggestions and a check of the typed line. The form does not wait for them
   const stopCode = v.stop?.code;
   useEffect(() => {
     if (!stopCode) return undefined;
     const controller = new AbortController();
     fetchStopLines(stopCode, controller.signal)
-      .then((data) => setState((s) => setLines(s, data)))
+      .then((data) =>
+        setState((s) => {
+          const next = setLines(s, data);
+          // Not in the middle of typing: leaving the field checks it
+          return document.activeElement?.id === 'line' ? next : checkLine(next);
+        })
+      )
       .catch((err) => {
-        if (err.name === 'AbortError') return;
-        const code = err.code === 'STOP_NOT_FOUND' ? 'STOP_NOT_FOUND' : null;
-        if (code) setState((s) => ({ ...s, errors: { ...s.errors, stop: code } }));
-        else setFormError({ code: err.code === 'RATE_LIMITED' ? err.code : 'LOOKUP', retryAfter: err.retryAfter });
+        // Any other failure: no suggestions, and the server checks the line anyway
+        if (err.code === 'STOP_NOT_FOUND') setState((s) => ({ ...s, errors: { ...s.errors, stop: err.code } }));
       });
     return () => controller.abort();
   }, [stopCode]);
@@ -122,6 +130,8 @@ function Form({ settings, onDone }) {
         .catch((err) => {
           if (err.name === 'AbortError' || err.code !== 'INVALID_FIELDS') return; // sending checks it again
           const found = Object.fromEntries(err.details.map((e) => [e.field, e.code]));
+          // Still typing the line: '4' on the way to '480' is not a mistake
+          if (document.activeElement?.id === 'line') delete found.line;
           setState((s) => ({ ...s, trip: null, errors: { ...s.errors, ...found } }));
         })
         .finally(() => !controller.signal.aborted && setFinding(false));
@@ -157,6 +167,8 @@ function Form({ settings, onDone }) {
     setFormError(null);
     try {
       const { complaintId } = await sendComplaint(toPayload(state, token));
+      if (remember) saveContact(v);
+      else clearContact();
       onDone({ complaintId, email: v.email.trim() });
     } catch (err) {
       const code = err.code ?? (err.status ? 'SERVER_ERROR' : 'NETWORK');
@@ -175,6 +187,15 @@ function Form({ settings, onDone }) {
     }
   };
 
+  // Also empties the fields that still hold what was saved; anything typed since stays
+  const forget = () => {
+    clearContact();
+    setState((s) => CONTACT_FIELDS.reduce((next, f) => (next.values[f] === saved[f] ? change(next, f, '') : next), s));
+    setSaved(null);
+    setRemember(false);
+    document.getElementById('remember')?.focus();
+  };
+
   const wrong = FIELDS.filter((f) => errors[f]);
   const goTo = (field) => (e) => {
     e.preventDefault();
@@ -184,6 +205,7 @@ function Form({ settings, onDone }) {
   };
   const showAlert = attempt > 0 && wrong.length > 0;
   const late = Number(v.reason) === LATE_REASON;
+  const sendText = sending ? 'שולח…' : 'שליחת התלונה';
 
   return (
     <form noValidate onSubmit={submit}>
@@ -216,19 +238,16 @@ function Form({ settings, onDone }) {
                 chosen={v.stop}
                 error={errors.stop}
                 onType={(text) => setState((s) => typeStop(s, text))}
-                onChoose={(stop) => {
-                  setFormError(null);
-                  setState((s) => chooseStop(s, stop));
-                }}
+                onChoose={(stop) => setState((s) => chooseStop(s, stop))}
               />
-              <Field {...input('line')} size="s2">
-                {(attrs) => (
-                  <select {...attrs} disabled={!lines}>
-                    <option value="">{lines ? 'בחירת קו' : v.stop && !errors.stop ? 'טוען קווים…' : 'קודם בוחרים תחנה'}</option>
-                    {(lines ?? []).map((l) => <option key={l}>{l}</option>)}
-                  </select>
-                )}
-              </Field>
+              <LineField
+                text={v.line}
+                lines={lines}
+                error={errors.line}
+                onType={(text) => setState((s) => change(s, 'line', text))}
+                onPick={(line) => setState((s) => change(s, 'line', line))}
+                onLeave={() => setState(checkLine)}
+              />
               <Field {...input('time')} size="s2" type="time" hint="לפי לוח הזמנים" />
               <Field
                 name="direction"
@@ -294,12 +313,23 @@ function Form({ settings, onDone }) {
                 hint={settings.emailReceipt ? 'לכאן יישלח אישור על קבלת התלונה' : undefined}
               />
             </div>
+            <div className="remember">
+              <label>
+                <input id="remember" type="checkbox" checked={remember} onChange={(e) => setRemember(e.target.checked)} aria-describedby="remember-hint" />
+                לזכור את השם, הטלפון והמייל במכשיר הזה
+              </label>
+              {saved && <button type="button" className="link" onClick={forget}>מחיקת הפרטים מהמכשיר</button>}
+              <p className="hint" id="remember-hint">לפעם הבאה. תעודת הזהות אינה נשמרת. לא מומלץ במחשב משותף.</p>
+            </div>
             {/* Honeypot: people do not see it, simple bots fill it */}
             <div className="trap" aria-hidden="true">
               <label htmlFor="website">אתר</label>
               <input id="website" name="website" tabIndex={-1} autoComplete="off" value={v.website} onChange={set('website')} />
             </div>
           </section>
+
+          {/* Same as the button of the summary; hidden on narrow screens, where the summary comes right after */}
+          <button type="submit" className="go under-form" disabled={sending}>{sendText}</button>
         </div>
 
         <aside className="box">
@@ -307,7 +337,7 @@ function Form({ settings, onDone }) {
           <Summary state={state} reasons={settings.reasons} late={late} />
           <div className="send">
             {settings.captchaSiteKey && <Captcha siteKey={settings.captchaSiteKey} round={captchaRound} onToken={setToken} />}
-            <button type="submit" className="go" disabled={sending}>{sending ? 'שולח…' : 'שליחת התלונה'}</button>
+            <button type="submit" className="go" disabled={sending}>{sendText}</button>
           </div>
           <p className="hint">הפרטים משמשים לטיפול בתלונה בלבד.</p>
         </aside>

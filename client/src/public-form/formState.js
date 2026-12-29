@@ -25,10 +25,11 @@ const TRIP_CODES = new Set([
   'NO_TRIP', 'TIME_IN_FUTURE', 'SCHEDULE_UNAVAILABLE', 'LINE_NOT_AT_STOP', 'DIRECTION_REQUIRED', 'TRIP_CHANGED',
 ]);
 
-export const emptyForm = () => ({
+/** contact: details saved in this browser (savedContact.js), or null. */
+export const emptyForm = (contact = null) => ({
   values: {
     date: '', stopText: '', stop: null, line: '', time: '', reason: '', arrival: '',
-    tz: '', firstName: '', lastName: '', phone: '', email: '', website: '',
+    tz: '', firstName: '', lastName: '', phone: '', email: '', website: '', ...contact,
   },
   lines: null, // lines of the chosen stop; null = not loaded
   trips: null, // trips found for date + stop + line + time; null = not looked up
@@ -36,6 +37,11 @@ export const emptyForm = () => ({
   substitutedFrom: null,
   errors: {}, // { [field]: code }
 });
+
+/** ' 048 ' -> '48', '480 א' -> '480א': the way line numbers are written in the schedule. */
+export const normalizeLine = (raw) => String(raw ?? '').replace(/\s+/g, '').replace(/^0+(?=\d)/, '');
+
+const lineIsWrong = ({ values: v, lines }) => Boolean(v.line && lines && !lines.includes(normalizeLine(v.line)));
 
 const without = (errors, ...fields) =>
   Object.fromEntries(Object.entries(errors).filter(([field]) => !fields.includes(field)));
@@ -45,7 +51,7 @@ const clearTrip = { trips: null, substitutedFrom: null };
 /**
  * One value typed or chosen. Only what depends on it is cleared:
  *   date, stop, line, time -> the found trips (the chosen direction is offered again)
- *   stop                   -> also the list of lines (the line stays if it stops there too)
+ *   stop                   -> also the list of lines (the typed line stays, and is checked again)
  *   reason                 -> the arrival time, unless it is still a late departure
  */
 export const change = (state, field, value) => {
@@ -70,13 +76,16 @@ export const chooseStop = (state, stop) => {
   return { ...next, values: { ...next.values, stopText: stop.name ? `${stop.code} – ${stop.name}` : String(stop.code) } };
 };
 
-/** Lines arrived: the line is kept only if it stops at the (new) stop. */
+/** Lines arrived. The typed line is never changed: see checkLine. */
 export const setLines = (state, { code, name, lines }) => {
   if (state.values.stop?.code !== code) return state;
-  const keep = lines.includes(state.values.line);
-  const values = { ...state.values, stop: { code, name }, stopText: `${code} – ${name}`, line: keep ? state.values.line : '' };
+  const values = { ...state.values, stop: { code, name }, stopText: `${code} – ${name}` };
   return { ...state, values, lines };
 };
+
+/** Marks a line that does not stop at the stop. Without the list of lines nothing is known yet. */
+export const checkLine = (state) =>
+  lineIsWrong(state) ? { ...state, errors: { ...state.errors, line: 'LINE_NOT_AT_STOP' } } : state;
 
 /** Trips arrived. One trip is chosen at once; the direction chosen before is kept if possible. */
 export const setTrips = (state, { trips, substitutedFrom }) => ({
@@ -97,13 +106,13 @@ export const setServerErrors = (state, list) => {
 
 /** Values for GET /trips, or null while one of them is missing or wrong. */
 export const tripQuery = ({ values: v, lines }) => {
-  if (!v.stop || !v.line || !lines?.includes(v.line)) return null;
+  if (!v.stop || !normalizeLine(v.line) || lineIsWrong({ values: v, lines })) return null;
   if (!validateIsoIncidentDate(v.date).valid || !parseDepartureTime(v.time).valid) return null;
-  return { date: v.date, stop: String(v.stop.code), line: v.line, time: v.time };
+  return { date: v.date, stop: String(v.stop.code), line: normalizeLine(v.line), time: v.time };
 };
 
 /** Every error that can be found without the server, { [field]: code }. */
-export const validate = ({ values: v, trips, trip }) => {
+export const validate = ({ values: v, lines, trips, trip }) => {
   const errors = {};
   const check = (field, value, code, isValid) => {
     if (!String(value ?? '').trim()) errors[field] = 'REQUIRED';
@@ -113,7 +122,8 @@ export const validate = ({ values: v, trips, trip }) => {
   if (!v.date) errors.date = 'REQUIRED';
   else if (!date.valid) errors.date = date.reason === 'out_of_range' ? 'DATE_OUT_OF_RANGE' : 'DATE_INVALID';
   if (!v.stop) errors.stop = v.stopText.trim() ? 'STOP_NOT_SELECTED' : 'REQUIRED';
-  if (!v.line) errors.line = 'REQUIRED';
+  if (!normalizeLine(v.line)) errors.line = 'REQUIRED';
+  else if (lineIsWrong({ values: v, lines })) errors.line = 'LINE_NOT_AT_STOP';
   check('time', v.time, 'TIME_INVALID', (t) => parseDepartureTime(t).valid);
   if (date.valid && v.time && !errors.time && departureWindow(v.date, v.time).inFuture) errors.time = 'TIME_IN_FUTURE';
   if (trips?.length > 1 && !trip) errors.direction = 'DIRECTION_REQUIRED';
@@ -131,7 +141,7 @@ export const validate = ({ values: v, trips, trip }) => {
 export const toPayload = ({ values: v, trips, trip }, captchaToken) => ({
   date: v.date,
   stop: String(v.stop.code),
-  line: v.line,
+  line: normalizeLine(v.line),
   time: v.time,
   // Only a trip that is on the screen now; otherwise the server finds it again
   ...(trips && trip ? { directionId: trip.directionId, plannedDepartureAt: trip.plannedDepartureAt } : {}),

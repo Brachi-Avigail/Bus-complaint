@@ -1,6 +1,6 @@
 import { describe, expect, test } from 'vitest';
 import {
-  change, chooseStop, chooseTrip, dateLimits, emptyForm, setLines, setServerErrors, setTrips, toPayload, tripQuery, typeStop, validate,
+  change, checkLine, chooseStop, chooseTrip, dateLimits, emptyForm, setLines, setServerErrors, setTrips, toPayload, tripQuery, typeStop, validate,
 } from './formState.js';
 
 const TRIP_A = { directionId: 0, destination: 'ירושלים', plannedDepartureAt: '2026-12-24T14:05:00' };
@@ -37,12 +37,23 @@ describe('changes clear only what depends on them', () => {
     const s = { ...filled(), errors: { time: 'REQUIRED', line: 'LINE_NOT_AT_STOP' } };
     expect(typeStop(s, '7').errors).toEqual({ time: 'REQUIRED' });
   });
-  test('new stop: the line stays only if it stops there', () => {
+  test('new stop: the typed line stays, and is marked if it does not stop there', () => {
     const next = chooseStop(filled(), { code: 7, name: 'אחרת' });
     expect(next.lines).toBeNull();
     expect(setLines(next, { code: 7, name: 'אחרת', lines: ['480'] }).values.line).toBe('480');
-    expect(setLines(next, { code: 7, name: 'אחרת', lines: ['1'] }).values.line).toBe('');
+    const wrong = checkLine(setLines(next, { code: 7, name: 'אחרת', lines: ['1'] }));
+    expect(wrong.values.line).toBe('480');
+    expect(wrong.errors).toEqual({ line: 'LINE_NOT_AT_STOP' });
+    expect(validate(wrong)).toEqual({ line: 'LINE_NOT_AT_STOP' });
+    expect(tripQuery(wrong)).toBeNull();
     expect(setLines(next, { code: 638, name: 'ישן', lines: ['1'] })).toBe(next); // late answer of the old stop
+  });
+  test('a line can be typed before the lines of the stop are loaded', () => {
+    const s = change({ ...filled(), lines: null }, 'line', ' 048 0א');
+    expect(checkLine(s)).toBe(s);
+    expect(validate(s)).toEqual({});
+    expect(tripQuery(s).line).toBe('480א');
+    expect(toPayload(s).line).toBe('480א');
   });
   test('typing in the stop field cancels the chosen stop', () => {
     const s = typeStop(filled(), '63');

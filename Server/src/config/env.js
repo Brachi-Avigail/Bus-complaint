@@ -48,6 +48,13 @@ const envSchema = z.object({
   // Express "trust proxy" (needed behind ngrok / a load balancer for correct req.ip). e.g. 1, true
   TRUST_PROXY: z.preprocess(emptyToUndefined, z.string().optional()),
 
+  // Address of the dashboard: /<ADMIN_PATH>. Hides the login page, does not replace the password.
+  // Not set = the dashboard is at /
+  ADMIN_PATH: z.preprocess(
+    emptyToUndefined,
+    z.string().regex(/^[A-Za-z0-9-]{8,64}$/, 'ADMIN_PATH must be 8-64 English letters, digits or hyphens').optional()
+  ),
+
   // Admin dashboard: secret that signs the login tokens (JWT, HS256). Required except in tests.
   JWT_SECRET: z.preprocess(
     emptyToUndefined,
@@ -79,6 +86,10 @@ if (!parsed.data.JWT_SECRET) {
 }
 
 export const env = Object.freeze(parsed.data);
+
+if (env.NODE_ENV === 'production' && !env.ADMIN_PATH) {
+  console.warn('ADMIN_PATH not set: the dashboard is served at /');
+}
 
 // IVR auth fails closed in production when nothing is configured (users API keeps working)
 if (env.NODE_ENV === 'production' && !env.IVR_SECRET && env.IVR_ALLOWED_IPS.length === 0) {
